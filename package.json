@@ -1,0 +1,11 @@
+{
+  "name": "thymer-line-commands",
+  "version": "1.0.0",
+  "description": "The shared !name args line-command protocol for Thymer plugins",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": "./linecommands.js" },
+  "files": ["linecommands.js"],
+  "scripts": { "test": "node --test test/*.test.js" },
+  "engines": { "node": ">=24.3" }
+}
