@@ -1,137 +1,177 @@
 // @ts-check
-// The shared line-command protocol: a line whose whole text is "!name args",
-// ended with Enter, runs the command `name`. A line holding only "!" lists every command of every
-// plugin. Any Thymer plugin can bundle this module: all copies share one registry on globalThis,
-// and each plugin runs only the names it registered itself. The module imports nothing, so the
-// copies stay interchangeable, and it writes no line: the plugin passes the writer (`write`).
-// A plugin may register the collections it keeps hidden (`isHidden`); no copy runs a command or lists on their lines.
+// The shared line-command protocol: a line whose whole text is "!name args", ended with Enter, runs the
+// command `name`. Any Thymer plugin can bundle this module. All copies in a window share one registry on
+// globalThis, and the registry holds one handler: the code of the newest copy. Each copy keeps only a small
+// frozen part (join, election, departure and three guarded calls into the handler), so every rule of an
+// Enter, a registration, a departure and a claim check comes from the newest code in the window.
+// The module imports nothing, so every copy stays interchangeable, and it writes no line itself.
 
-/** The protocol version of this copy; a copy with a higher one upgrades the shared registry in place. The registry's shape only grows. */
+/** The protocol version of this copy; the highest version in a workspace supplies the handler. */
 export const VERSION = 1;
 
-const REGISTRY = Symbol.for("thymer.lineCommands");
+/** @typedef {{ plugin: string, workspace: string, data: DataAPI, ui: UIAPI,
+ *   write: (lineGuid: string, text: string, expected?: PluginLineItemSegment[]) => Promise<unknown>,
+ *   isHidden?: (collectionGuid: string | null) => boolean,
+ *   handler: Handler, gone: boolean, off: () => void }} Copy */
+/** @typedef {{ name: string, description: string,
+ *   run: (args: string, line: PluginLineItem) => unknown,
+ *   copy?: Copy }} Command */   // copy is absent only on a command left by the unreleased build
+/** @typedef {{ version: number,
+ *   handle: (ev: PluginEventLineItem, copy: Copy) => Promise<void>,
+ *   act: (ev: PluginEventLineItem, line: PluginLineItem, copy: Copy) => Promise<void>,
+ *   claims: (segments: PluginLineItemSegment[], copy: Copy) => boolean,
+ *   register: (copy: Copy, cmd: { name: string, description: string, run: Command["run"] }) => boolean,
+ *   leave: (copy: Copy) => void }} Handler */
+/** @typedef {{
+ *   commands: Map<string, Command>,
+ *   copies: Map<string, Copy>,
+ *   handler: Handler | null,
+ *   claimed: Map<string, number>,
+ *   list: { dropdown: PluginDropdown, copy: Copy } | null }} Registry */
 
-/** "!", "!name" or "!name args": the whole line, nothing before the "!". The name is lower case. */
+/** The handler's methods take all state from their arguments and this registry, never from the copy that installed them. */
+const registry = () => /** @type {Registry} */ (/** @type {any} */ (globalThis)[Symbol.for("thymer.lineCommands")]);
+
+/** "!", "!name" or "!name args": the whole line, nothing before the "!". */
 const LINE = /^!(?:([a-z][a-z0-9-]*)(?: (.*))?)?$/;
+const NAME = /^[a-z][a-z0-9-]*$/;
+/** Line types a key press never makes: plugin code creates them, for example an embed next to a command line. */
+const NOT_TYPED = new Set(["transclusion", "ref", "query", "image", "file", "media", "artifact", "table", "table-row", "table-cell", "app", "gplugin", "document", "error"]);
+/** An ended claim lives at least this long, so a copy that hears the Enter late skips it. */
+const CLAIM_MS = 10_000;
 
 /**
- * @typedef {object} Entry
- * @property {string} name
- * @property {string} description
- * @property {string} plugin the guid of the registering plugin
- * @property {(args: string, line: PluginLineItem) => unknown} run
- * @property {number} version the module version of the copy that registered it
+ * The one parse rule of Enter and claims: only plain-text segments, joined to "!name args"; null is no command, name null the lone "!".
+ * @param {any} segments @returns {{ name: string | null, args: string } | null}
  */
-/** @typedef {{ version: number, commands: Map<string, Entry>, hidden: Map<string, (collectionGuid: string | null) => boolean> }} Registry hidden: one predicate per plugin guid */
-
-/**
- * @param {string} text
- * @returns {{ name: string | null, args: string } | null} name null is the lone "!"; null is no command
- */
-export function parse(text) {
-  const m = LINE.exec(text);
-  return m ? { name: m[1] ?? null, args: (m[2] ?? "").trim() } : null;
-}
-
-/** The text of a line made only of text segments; null for any other line, a link line included. @param {any} segments @returns {string | null} */
-export function textOf(segments) {
+function parse(segments) {
   if (!Array.isArray(segments)) return null;
   let text = "";
   for (const s of segments) {
     if (s?.type !== "text") return null;
     text += String(s.text ?? "");
   }
-  return text;
+  const m = LINE.exec(text);
+  return m ? { name: m[1] ?? null, args: (m[2] ?? "").trim() } : null;
+}
+
+/** A record counts for the asker only while it is not gone, is still its plugin's record and shares the asker's workspace. @param {Registry} reg @param {Copy | undefined} c @param {Copy} asker */
+const live = (reg, c, asker) => Boolean(c && !c.gone && reg.copies.get(c.plugin) === c && c.workspace === asker.workspace);
+
+/** @param {Map<string, number>} claimed @param {number} now */
+function prune(claimed, now) {
+  // Oldest first; in-flight entries stay, and the walk stops at the first ended entry within the bound.
+  for (const [guid, end] of claimed) {
+    if (end === Infinity) continue;
+    if (now - end > CLAIM_MS) claimed.delete(guid);
+    else break;
+  }
+}
+
+/** @type {Handler["handle"]} */
+async function handle(ev, copy) {
+  const reg = registry();
+  const guid = ev.lineItemGuid;
+  if (!ev.source?.isLocal || !guid || !live(reg, copy, copy)) return;
+  const type = /** @type {any} */ (ev).type;
+  if (type != null && NOT_TYPED.has(type)) return;
+  // Claim before the first await: in the window's one thread, two copies can never both take one Enter.
+  prune(reg.claimed, performance.now());
+  if (reg.claimed.has(guid)) return;
+  reg.claimed.set(guid, Infinity);
+  try {
+    const at = /** @type {any} */ (ev).afterGuid ?? /** @type {any} */ (ev).parentGuid;
+    if (!at) return;
+    for (const c of reg.copies.values()) {
+      if (!c.isHidden || !live(reg, c, copy)) continue;
+      try { if (c.isHidden(ev.collectionGuid ?? null)) return; } catch { /* a throwing predicate fails open: failing closed would stop every command in the window */ }
+    }
+    const line = await copy.data.getLineItem(at);
+    await reg.handler?.act(ev, /** @type {PluginLineItem} */ (line), copy);
+  } finally {
+    reg.claimed.set(guid, performance.now());
+  }
+}
+
+/** @type {Handler["act"]} */
+async function act(ev, line, copy) {
+  const reg = registry();
+  if (!line) return;
+  if (ev.recordGuid && line.record?.guid !== ev.recordGuid) return; // moved into another record during the read
+  const cmd = parse(line.segments);
+  if (!cmd?.name) return; // shortcut: the lone "!" lists nothing yet; the list arrives with the pick rules
+  const c = reg.commands.get(cmd.name);
+  if (c && live(reg, c.copy, copy)) await c.run(cmd.args, line);
+}
+
+/** @type {Handler["claims"]} */
+function claims(segments, copy) {
+  const reg = registry();
+  const cmd = parse(segments);
+  return Boolean(cmd?.name && live(reg, reg.commands.get(cmd.name)?.copy, copy));
+}
+
+/** @type {Handler["register"]} */
+function register(copy, cmd) {
+  const reg = registry();
+  if (!live(reg, copy, copy)) return false;
+  const { name, description, run } = cmd ?? {};
+  if (typeof name !== "string" || !NAME.test(name) || typeof run !== "function") return false;
+  const held = reg.commands.get(name)?.copy;
+  if (held && held.plugin !== copy.plugin && live(reg, held, copy)) return false;
+  reg.commands.set(name, { name, description, run, copy });
+  return true;
+}
+
+/** @type {Handler["leave"]} */
+function leave(copy) {
+  const reg = registry();
+  for (const [name, c] of reg.commands) if (c.copy === copy) reg.commands.delete(name);
+  if (reg.list?.copy === copy) {
+    try { reg.list.dropdown.destroy(); } catch { /* a dropdown that fails to close is the host's; the list is gone either way */ }
+    reg.list = null;
+  }
 }
 
 /**
- * One plugin's handle on the shared registry. `plugin` is the plugin's guid (this.getGuid()),
- * `write(lineGuid, text)` its line writer; it must resolve, never reject.
- * `isHidden(collectionGuid)` is the plugin's live rule for its hidden collections; a plugin's predicate is read at every Enter, so it stays current. `version` is a test seam.
- * @param {{ events: EventsAPI, ui: UIAPI, data: DataAPI, plugin: string, write: (lineGuid: string, text: string) => Promise<unknown>, isHidden?: (collectionGuid: string | null) => boolean, version?: number }} deps
+ * One plugin's copy of the protocol. `plugin` is the plugin's guid, `workspace` its workspace guid,
+ * `write(lineGuid, text, expected)` its line writer, `isHidden(collectionGuid)` its rule for the collections it keeps hidden.
+ * @param {{ events: EventsAPI, ui: UIAPI, data: DataAPI, plugin: string, workspace: string,
+ *   write: Copy["write"], isHidden?: Copy["isHidden"] }} deps
+ * @returns {{ register: (cmd: { name: string, description: string, run: Command["run"] }) => boolean,
+ *   claimsLine: (segments: PluginLineItemSegment[]) => boolean, off: () => void }}
  */
-export function createLineCommands({ events, ui, data, plugin, write, isHidden, version = VERSION }) {
-  const host = /** @type {any} */ (globalThis);
-  /** @type {Registry} */ const reg = (host[REGISTRY] ??= { version, commands: new Map() });
-  if (reg.version < version) reg.version = version;
-  const hidden = (reg.hidden ??= new Map()); // the field is new to a registry made earlier: it grows in place
-  if (isHidden) hidden.set(plugin, isHidden);
-  /** The entries this copy made: it runs only these. @type {Map<string, Entry>} */ const mine = new Map();
-  /** @type {PluginDropdown | null} */ let dropdown = null;
-
-  const closeList = () => {
-    dropdown?.destroy();
-    dropdown = null;
-  };
-
-  /** The plugin that lists at "!" plus Enter, derived now from the entries: highest version, then registration order. No state, so no handover when it unloads. */
-  const lister = () => {
-    /** @type {Entry | null} */ let best = null;
-    for (const e of reg.commands.values()) if (!best || e.version > best.version) best = e;
-    return best?.plugin;
-  };
-
-  /** @param {PluginLineItem} line */
-  const openList = (line) => {
-    const attachedTo = ui.getActivePanel()?.getElement();
-    if (!attachedTo) return;
-    closeList();
-    dropdown = ui.createDropdown({
-      attachedTo,
-      options: [...reg.commands.values()].map((e) => ({ label: `!${e.name}: ${e.description}`, onSelected: () => { closeList(); void write(line.guid, `!${e.name}`); } })),
-    });
-  };
-
-  // A local created event is the Enter: the new line sits after the command line (afterGuid), or under it when the command
-  // line has open children (parentGuid, afterGuid null). The line is read fresh, so a pause while typing never fires, and a line
-  // that already ran reads as its link and never runs twice.
-  const id = events.on("lineitem.created", async (/** @type {any} */ ev) => {
-    if (!ev.source.isLocal) return;
-    const guid = ev.afterGuid ?? ev.parentGuid;
-    if (!guid) return;
-    try {
-      for (const f of hidden.values()) if (f(ev.collectionGuid ?? null)) return; // before the read: a plugin's own lines never run a command
-      const line = await data.getLineItem(guid);
-      const text = textOf(line?.segments);
-      const cmd = line && text !== null ? parse(text) : null;
-      if (!line || !cmd) return;
-      if (cmd.name === null) {
-        if (lister() === plugin) openList(line);
-        return;
-      }
-      const entry = reg.commands.get(cmd.name);
-      if (entry && entry === mine.get(cmd.name)) await entry.run(cmd.args, line);
-    } catch { /* shortcut: a read that rejects ends this Enter's check; the module has no status channel, a command reports its own errors */ }
+export function createLineCommands({ events, ui, data, plugin, workspace, write, isHidden }) {
+  /** @type {Handler} */ const HANDLER = { version: VERSION, handle, act, claims, register, leave };
+  // Frozen at version 1: every copy of every version runs exactly this code; it may only gain fields.
+  /** @type {Copy} */ const me = { plugin, workspace, data, ui, write, isHidden, handler: HANDLER, gone: false, off };
+  /** @type {string | null} */ let id = events.on("lineitem.created", async (ev) => {
+    try { await reg.handler?.handle(ev, me); } catch {}
   }, { collection: "*" });
-
+  const g = /** @type {any} */ (globalThis);
+  /** @type {Registry} */ const reg = (g[Symbol.for("thymer.lineCommands")] ??= {});
+  reg.commands ??= new Map(); reg.copies ??= new Map(); reg.claimed ??= new Map();
+  reg.handler ??= null; reg.list ??= null;
+  function elect() {
+    /** @type {Handler | null} */ let best = null;
+    for (const c of reg.copies.values())
+      if (c.workspace === workspace && (!best || c.handler.version >= best.version)) best = c.handler;
+    reg.handler = best;
+  }
+  function off() {
+    me.gone = true;
+    if (id !== null) try { events.off(id); id = null; } catch {}
+    try { reg.handler?.leave(me); } catch {}
+    if (reg.copies.get(plugin) === me) reg.copies.delete(plugin);
+    elect();
+  }
+  const prev = reg.copies.get(plugin);
+  if (prev) try { prev.off(); } catch {}
+  reg.copies.delete(plugin); reg.copies.set(plugin, me);
+  elect();
   return {
-    /**
-     * @param {{ name: string, description: string, run: Entry["run"] }} cmd
-     * @returns {false | (() => void)} false when another plugin holds the name; the same plugin registering again replaces its entry
-     */
-    register({ name, description, run }) {
-      const held = reg.commands.get(name);
-      if (held && held.plugin !== plugin) return false;
-      const entry = { name, description, plugin, run, version };
-      reg.commands.set(name, entry);
-      mine.set(name, entry);
-      return () => {
-        if (reg.commands.get(name) === entry) reg.commands.delete(name);
-        if (mine.get(name) === entry) mine.delete(name);
-      };
-    },
-    /** True for a line text of a registered name (any plugin's), alone or followed by a space and args: Paste leaves such a line alone. @param {string} text */
-    claims(text) {
-      const cmd = parse(text);
-      return Boolean(cmd?.name && reg.commands.has(cmd.name));
-    },
-    /** Removes this copy's entries and its listener; another plugin's entries stay. */
-    off() {
-      for (const [name, e] of mine) if (reg.commands.get(name) === e) reg.commands.delete(name);
-      mine.clear();
-      if (hidden.get(plugin) === isHidden) hidden.delete(plugin);
-      events.off(id);
-      closeList();
-    },
+    register(cmd) { try { return !me.gone && reg.handler?.register(me, cmd) === true; } catch { return false; } },
+    claimsLine(segments) { try { return !me.gone && reg.handler?.claims(segments, me) === true; } catch { return false; } },
+    off,
   };
 }
