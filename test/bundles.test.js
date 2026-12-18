@@ -15,6 +15,8 @@ import { build } from "esbuild";
 const SRC = fileURLToPath(new URL("../linecommands.js", import.meta.url));
 const FROZEN = readFileSync(fileURLToPath(new URL("./fixtures/v1.0.0.js", import.meta.url)), "utf8");
 const MARK = "[higher] ";
+/** The VERSION of the current source. */
+const CURRENT = Number(/^export const VERSION = (\d+);$/m.exec(readFileSync(SRC, "utf8"))?.[1]);
 /** The entry of a fake plugin's bundle. */
 const PLUGIN = `
 import { VERSION, createLineCommands } from SRC;
@@ -40,9 +42,9 @@ async function bundle(dir, globalName, version, marked) {
       setup(b) {
         b.onLoad({ filter: /linecommands\.js$/ }, (args) => {
           const src = readFileSync(args.path, "utf8");
-          let code = src.replace(/^export const VERSION = 1;$/m, `export const VERSION = ${version};`);
+          let code = src.replace(/^export const VERSION = \d+;$/m, `export const VERSION = ${version};`);
           if (marked) code = code.replace("label: `!${c.name}", `label: \`${MARK}!\${c.name}`);
-          assert.equal(code === src, version === 1 && !marked, `the transform of ${globalName} took effect`);
+          assert.equal(code === src, version === CURRENT && !marked, `the transform of ${globalName} took effect`);
           if (marked) assert.ok(code.includes(MARK), "the label marker was written");
           return { contents: code, loader: "js" };
         });
@@ -57,7 +59,7 @@ async function bundle(dir, globalName, version, marked) {
 before(async () => {
   // Built into a temporary directory, so nothing reaches the repository.
   dir = mkdtempSync(join(tmpdir(), "bundles-"));
-  code = { older: await bundle(dir, "OlderCopy", 1, false), higher: await bundle(dir, "HigherCopy", 2, true), current: await bundle(dir, "CurrentCopy", 1, true) };
+  code = { older: await bundle(dir, "OlderCopy", CURRENT - 1, false), higher: await bundle(dir, "HigherCopy", CURRENT, true), current: await bundle(dir, "CurrentCopy", CURRENT, true) };
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -118,8 +120,8 @@ function enterOf(world) {
 }
 
 /**
- * A fresh window with the frozen bundle of tag v1.0.0 and the current code (VERSION 1, labels marked), joined in the
- * given order. Both are VERSION 1, so the later join supplies the handler and a marked label shows the current copy built the list.
+ * A fresh window with the frozen bundle of tag v1.0.0 (VERSION 1) and the current code (a higher VERSION, labels marked),
+ * joined in the given order. The current copy supplies the handler in either order, and a marked label shows it built the list.
  * @param {boolean} frozenFirst
  */
 function frozenWindow(frozenFirst) {
@@ -206,11 +208,10 @@ test("after off() of the higher bundle the other's commands still run and the li
   assert.deepEqual(labels(all[0]), ["!demo: does demo"], "no marker, and the gone bundle's command is not listed");
 });
 
-// Seam 2 with real older code: the frozen bundle of tag v1.0.0 beside the current code. Both are VERSION 1; on a tie the
-// later join supplies the handler, so the current copy handles when it loads second and the frozen copy when it loads first.
+// Seam 2 with real older code: the frozen bundle of tag v1.0.0 beside the current code. The current VERSION is higher, so
+// its handler decides whatever the load order, and the frozen copy's commands run through that handler.
 for (const frozenFirst of [true, false]) {
   const load = frozenFirst ? "frozen v1.0.0 loads first" : "current loads first";
-  const handlerMarked = frozenFirst; // the current copy's handler marks labels; the frozen one never does
 
   test(`frozen v1.0.0 and current: both plugins' commands run from one registry when ${load}`, async () => {
     const w = frozenWindow(frozenFirst);
@@ -229,7 +230,7 @@ for (const frozenFirst of [true, false]) {
       const w = frozenWindow(frozenFirst);
       w.F.add("demo");
       w.C.add("other");
-      assert.equal(w.registry().handler.version, 1, "a tie");
+      assert.equal(w.registry().handler.version, CURRENT, "the current copy supplies the handler");
       const order = first === "f" ? [w.f, w.c] : [w.c, w.f];
       const g = await w.enter("!demo x", order);
       assert.deepEqual(ran(w.F), [["x", g]], "the command ran once");
@@ -240,14 +241,14 @@ for (const frozenFirst of [true, false]) {
     });
   }
 
-  test(`frozen v1.0.0 and current: one list holds both plugins' commands when ${load}, built by the later join`, async () => {
+  test(`frozen v1.0.0 and current: one list holds both plugins' commands when ${load}, built by the current handler`, async () => {
     const w = frozenWindow(frozenFirst);
     w.F.add("demo");
     w.C.add("other");
     await w.enter("!", [w.f, w.c]);
     const all = [...w.f.dropdowns, ...w.c.dropdowns];
     assert.equal(all.length, 1);
-    const want = ["!demo: does demo", "!other: does other"].map((l) => (handlerMarked ? MARK : "") + l);
-    assert.deepEqual(labels(all[0]).sort(), want, handlerMarked ? "the current handler joined later and marked the list" : "the frozen handler joined later and left the list unmarked");
+    const want = ["!demo: does demo", "!other: does other"].map((l) => MARK + l);
+    assert.deepEqual(labels(all[0]).sort(), want, "the current handler marked the list, though the frozen copy owns one command");
   });
 }
