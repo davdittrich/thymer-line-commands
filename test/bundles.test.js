@@ -14,15 +14,25 @@ import { build } from "esbuild";
 
 const SRC = fileURLToPath(new URL("../linecommands.js", import.meta.url));
 const MARK = "[higher] ";
+/** The entry of a fake plugin's bundle. */
+const PLUGIN = `
+import { VERSION, createLineCommands } from SRC;
+export { VERSION };
+export function start(deps) {
+  /** @type {string[][]} */ const runs = [];
+  const lc = createLineCommands(deps);
+  return { lc, runs, add: (name) => lc.register({ name, description: \`does \${name}\`, run: (args, line) => { runs.push([args, line.guid]); } }) };
+}`;
 
 /**
- * One fake plugin bundled as an IIFE on its own global. The load transform raises VERSION and marks list labels
- * for the copy that asks for it; each replacement must hit, or the test would prove nothing.
+ * One fake plugin bundled as an IIFE on its own global. The plugin lives inside the bundle: it creates its copy of the
+ * module and adds commands whose `run` records into the bundle's own `runs`. The load transform raises VERSION and
+ * marks list labels for the copy that asks for it; each replacement must hit, or the test would prove nothing.
  * @param {string} dir @param {string} globalName @param {number} version @param {boolean} marked
  */
 async function bundle(dir, globalName, version, marked) {
   await build({
-    stdin: { contents: `export { VERSION, createLineCommands } from ${JSON.stringify(SRC)};`, resolveDir: "/", loader: "js" },
+    stdin: { contents: PLUGIN.replace("SRC", JSON.stringify(SRC)), resolveDir: "/", loader: "js" },
     bundle: true, outfile: join(dir, `${globalName}.js`), format: "iife", globalName, logLevel: "silent",
     plugins: [{
       name: "transform",
@@ -68,8 +78,8 @@ function host(world, plugin, isHidden) {
   return { deps, dropdowns, writes, deliver: (/** @type {any} */ ev) => Promise.all(handlers.filter((h) => !h.off).map((h) => h.fn(ev))) };
 }
 
-/** A command that records its runs. @param {string} name @param {string[][]} runs */
-const cmd = (name, runs) => ({ name, description: `does ${name}`, run: (/** @type {string} */ args, /** @type {any} */ line) => { runs.push([args, line.guid]); } });
+/** The runs a bundle's plugin recorded, copied out of the bundle's realm. @param {{ runs: string[][] }} plugin */
+const ran = (plugin) => Array.from(plugin.runs, (r) => Array.from(r));
 
 /**
  * A fresh window: the older bundle loads first and the higher one second, each export taken before the next bundle
@@ -85,11 +95,11 @@ function window(o = {}) {
   const higher = vm.runInContext("HigherCopy", ctx);
   const a = host(world, "pa", o.olderHidden);
   const b = host(world, "pb", o.higherHidden);
-  const lcA = older.createLineCommands(a.deps);
-  const lcB = higher.createLineCommands(b.deps);
+  const A = older.start(a.deps);
+  const B = higher.start(b.deps);
   let n = 0;
   return {
-    world, a, b, lcA, lcB, versions: [older.VERSION, higher.VERSION],
+    world, a, b, A, B, versions: [older.VERSION, higher.VERSION],
     registry: () => vm.runInContext("globalThis[Symbol.for('thymer.lineCommands')]", ctx),
     /** A local Enter after the line `guid` holding `text`, heard by the hosts in the given order. @param {string} text @param {any[]} order @param {string} [collection] */
     async enter(text, order, collection = "c1") {
@@ -107,38 +117,35 @@ const labels = (/** @type {any} */ d) => Array.from(d.opts.options, (/** @type {
 
 test("both plugins' commands run from one registry, and a name clash returns false", async () => {
   const w = window();
-  /** @type {string[][]} */ const runsA = [], runsB = [], clash = [];
-  assert.equal(w.lcA.register(cmd("jira", runsA)), true);
-  assert.equal(w.lcB.register(cmd("jira", clash)), false, "the name belongs to the other plugin's bundle");
-  assert.equal(w.lcB.register(cmd("other", runsB)), true);
+  assert.equal(w.A.add("demo"), true);
+  assert.equal(w.B.add("demo"), false, "the name belongs to the other plugin's bundle");
+  assert.equal(w.B.add("other"), true);
   assert.equal(w.registry().copies.size, 2, "one registry holds both bundles' copies");
-  const g1 = await w.enter("!jira x", [w.a, w.b]);
+  const g1 = await w.enter("!demo x", [w.a, w.b]);
   const g2 = await w.enter("!other y", [w.a, w.b]);
-  assert.deepEqual(runsA, [["x", g1]]);
-  assert.deepEqual(runsB, [["y", g2]]);
-  assert.deepEqual(clash, []);
+  assert.deepEqual(ran(w.A), [["x", g1]]);
+  assert.deepEqual(ran(w.B), [["y", g2]], "the refused name ran nothing in the second bundle");
 });
 
 test("a lone ! opens exactly one list holding both plugins' commands", async () => {
   const w = window();
-  w.lcA.register(cmd("jira", []));
-  w.lcB.register(cmd("other", []));
+  w.A.add("demo");
+  w.B.add("other");
   await w.enter("!", [w.a, w.b]);
   const all = [...w.a.dropdowns, ...w.b.dropdowns];
   assert.equal(all.length, 1);
-  assert.deepEqual(labels(all[0]).sort(), [`${MARK}!jira: does jira`, `${MARK}!other: does other`]);
+  assert.deepEqual(labels(all[0]).sort(), [`${MARK}!demo: does demo`, `${MARK}!other: does other`]);
 });
 
 for (const [title, pick] of /** @type {const} */ ([["higher bundle hears the Enter first", "bFirst"], ["older bundle hears the Enter first", "aFirst"]])) {
   test(`one run and one read through the higher bundle when the ${title}`, async () => {
     const w = window();
-    /** @type {string[][]} */ const runs = [];
-    w.lcA.register(cmd("jira", runs));
-    w.lcB.register(cmd("other", []));
+    w.A.add("demo");
+    w.B.add("other");
     assert.deepEqual(w.versions, [1, 2]);
     const order = pick === "bFirst" ? [w.b, w.a] : [w.a, w.b];
-    const g = await w.enter("!jira x", order);
-    assert.deepEqual(runs, [["x", g]], "the command ran once");
+    const g = await w.enter("!demo x", order);
+    assert.deepEqual(ran(w.A), [["x", g]], "the command ran once");
     assert.equal(w.world.reads, 1, "one line read for both copies");
     assert.equal(w.registry().handler.version, 2, "the higher bundle supplies the handler");
     await w.enter("!", order);
@@ -153,26 +160,25 @@ for (const owner of /** @type {const} */ (["older", "higher"])) {
   test(`a hidden predicate from the ${owner} bundle stops the other bundle's command on that collection`, async () => {
     const hide = (/** @type {string | null} */ g) => g === "hidden";
     const w = window(owner === "older" ? { olderHidden: hide } : { higherHidden: hide });
-    /** @type {string[][]} */ const runs = [];
-    (owner === "older" ? w.lcB : w.lcA).register(cmd("jira", runs));
-    await w.enter("!jira x", [w.a, w.b], "hidden");
-    assert.deepEqual(runs, [], "the hidden collection stops the command");
-    const g = await w.enter("!jira y", [w.a, w.b], "c1");
-    assert.deepEqual(runs, [["y", g]], "another collection still runs it");
+    const plugin = owner === "older" ? w.B : w.A;
+    plugin.add("demo");
+    await w.enter("!demo x", [w.a, w.b], "hidden");
+    assert.deepEqual(ran(plugin), [], "the hidden collection stops the command");
+    const g = await w.enter("!demo y", [w.a, w.b], "c1");
+    assert.deepEqual(ran(plugin), [["y", g]], "another collection still runs it");
   });
 }
 
 test("after off() of the higher bundle the other's commands still run and the list has no marker", async () => {
   const w = window();
-  /** @type {string[][]} */ const runs = [];
-  w.lcA.register(cmd("jira", runs));
-  w.lcB.register(cmd("other", []));
-  w.lcB.off();
+  w.A.add("demo");
+  w.B.add("other");
+  w.B.lc.off();
   assert.equal(w.registry().handler.version, 1, "the older bundle supplies the handler again");
-  const g = await w.enter("!jira x", [w.a, w.b]);
-  assert.deepEqual(runs, [["x", g]]);
+  const g = await w.enter("!demo x", [w.a, w.b]);
+  assert.deepEqual(ran(w.A), [["x", g]]);
   await w.enter("!", [w.a, w.b]);
   const all = [...w.a.dropdowns, ...w.b.dropdowns];
   assert.equal(all.length, 1);
-  assert.deepEqual(labels(all[0]), ["!jira: does jira"], "no marker, and the gone bundle's command is not listed");
+  assert.deepEqual(labels(all[0]), ["!demo: does demo"], "no marker, and the gone bundle's command is not listed");
 });

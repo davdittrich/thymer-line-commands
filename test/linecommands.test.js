@@ -110,12 +110,12 @@ const seg = (text) => [{ type: "text", text }];
 
 test("an Enter after a command line runs it once with its args and line, through one listener for every collection", async () => {
   const w = world();
-  w.line("L", "!jira ABC-123");
+  w.line("L", "!demo KEY-123");
   const h = host(w, "p1");
   /** @type {Array<[string, string]>} */ const runs = [];
-  assert.equal(h.lc.register(cmd("jira", runs)), true);
+  assert.equal(h.lc.register(cmd("demo", runs)), true);
   await w.enter("L");
-  assert.deepEqual(runs, [["ABC-123", "L"]]);
+  assert.deepEqual(runs, [["KEY-123", "L"]]);
   assert.deepEqual(h.handlers.map((x) => x.name), ["lineitem.created"]);
   assert.equal(h.handlers[0].opts.collection, "*");
 });
@@ -125,8 +125,8 @@ test("Enter and claimsLine read one parse rule over plain-text segments", async 
   const p1 = host(w, "p1");
   const p2 = host(w, "p2");
   /** @type {Array<[string, string]>} */ const runs = [];
-  p1.lc.register(cmd("jira", runs));
-  const yes = [["!jira", ""], ["!jira ABC-1", "ABC-1"], ["!jira ABC-1 complete", "ABC-1 complete"], ["!jira   x  ", "x"]];
+  p1.lc.register(cmd("demo", runs));
+  const yes = [["!demo", ""], ["!demo KEY-1", "KEY-1"], ["!demo KEY-1 complete", "KEY-1 complete"], ["!demo   x  ", "x"]];
   for (const [text, args] of yes) {
     assert.equal(p2.lc.claimsLine(seg(text)), true, text);
     w.line("L", text);
@@ -134,14 +134,14 @@ test("Enter and claimsLine read one parse rule over plain-text segments", async 
     await w.enter("L");
     assert.deepEqual(runs, [[args, "L"]], text);
   }
-  const two = [{ type: "text", text: "!jira " }, { type: "text", text: "ABC-1" }];
+  const two = [{ type: "text", text: "!demo " }, { type: "text", text: "KEY-1" }];
   assert.equal(p2.lc.claimsLine(two), true, "two plain-text segments");
   w.line("T", two);
   runs.length = 0;
   await w.enter("T");
-  assert.deepEqual(runs, [["ABC-1", "T"]]);
-  const no = ["!", "!nope x", "!jiraa", "x !jira", " !jira", "!Jira", "! jira", "!1a", "!jira\nx", "ABC-1", ""];
-  const link = [{ type: "text", text: "!jira " }, { type: "linkobj", text: { link: "u", title: "t" } }];
+  assert.deepEqual(runs, [["KEY-1", "T"]]);
+  const no = ["!", "!nope x", "!demoa", "x !demo", " !demo", "!Demo", "! demo", "!1a", "!demo\nx", "KEY-1", ""];
+  const link = [{ type: "text", text: "!demo " }, { type: "linkobj", text: { link: "u", title: "t" } }];
   runs.length = 0;
   for (const segments of [...no.map(seg), link]) {
     assert.equal(p2.lc.claimsLine(segments), false, JSON.stringify(segments));
@@ -152,17 +152,16 @@ test("Enter and claimsLine read one parse rule over plain-text segments", async 
   assert.equal(p2.lc.claimsLine(/** @type {any} */ (null)), false);
 });
 
-test("an unknown name, a non-local event, an updated event and a gone line run nothing", async () => {
+test("an unknown name, a non-local event and a gone line run nothing", async () => {
   const w = world();
   w.line("A", "!other x");
-  w.line("C", "!jira x");
+  w.line("C", "!demo x");
   const h = host(w, "p1");
   /** @type {Array<[string, string]>} */ const runs = [];
-  h.lc.register(cmd("jira", runs));
+  h.lc.register(cmd("demo", runs));
   await w.enter("A");
   await w.enter("C", { source: { isLocal: false } });
-  await Promise.all(h.handlers.map((x) => x.fn({ ...w.event("C"), name: "lineitem.updated" }))).catch(() => {});
-  runs.length = 0;
+  assert.deepEqual(runs, [], "a non-local event ran nothing");
   await w.enter("gone");
   assert.deepEqual(runs, []);
   await w.enter("C"); // positive control
@@ -171,9 +170,9 @@ test("an unknown name, a non-local event, an updated event and a gone line run n
 
 test("a line the command changed runs nothing on later Enters that name it", async () => {
   const w = world();
-  w.line("L", "!jira ABC-1");
+  w.line("L", "!demo KEY-1");
   /** @type {Array<[string, string]>} */ const runs = [];
-  host(w, "p1").lc.register(cmd("jira", runs, (line) => { line.segments = [{ type: "linkobj", text: {} }]; }));
+  host(w, "p1").lc.register(cmd("demo", runs, (line) => { line.segments = [{ type: "linkobj", text: {} }]; }));
   await w.enter("L");
   await w.enter("L");
   await w.enter(null, { parentGuid: "L" });
@@ -182,11 +181,11 @@ test("a line the command changed runs nothing on later Enters that name it", asy
 
 test("an Enter names its command line by afterGuid, else parentGuid; without both, or without lineItemGuid, nothing runs", async () => {
   const w = world();
-  w.line("L", "!jira ABC-1");
+  w.line("L", "!demo KEY-1");
   w.line("P", "plain parent");
   const h = host(w, "p1");
   /** @type {Array<[string, string]>} */ const runs = [];
-  h.lc.register(cmd("jira", runs));
+  h.lc.register(cmd("demo", runs));
   await w.enter(null, { parentGuid: "P" });
   await w.enter(null, { parentGuid: null });
   await w.enter("L", { lineItemGuid: undefined });
@@ -194,7 +193,7 @@ test("an Enter names its command line by afterGuid, else parentGuid; without bot
   assert.deepEqual(runs, []);
   assert.equal(w.reads, 1, "only the plain parent was read");
   await w.enter(null, { parentGuid: "L" });
-  assert.deepEqual(runs, [["ABC-1", "L"]]);
+  assert.deepEqual(runs, [["KEY-1", "L"]]);
 });
 
 test("two copies hear one Enter: the command runs once, with one line read, whichever plugin registered it", async () => {
@@ -232,11 +231,26 @@ test("Enters whose events reach the copies interleaved each run once", async () 
   assert.equal(w.reads, 2);
 });
 
+test("claimsLine answers through the installed handler's parser, not through a parser of its own", () => {
+  const w = world();
+  const h = host(w, "p1");
+  /** @type {Array<[any, any]>} */ const asked = [];
+  let answer = true;
+  reg().handler.claims = (/** @type {any} */ segments, /** @type {any} */ copy) => (asked.push([segments, copy]), answer);
+  const text = seg("not a command");
+  assert.equal(h.lc.claimsLine(text), true, "the handler's yes");
+  answer = false;
+  assert.equal(h.lc.claimsLine(seg("!one")), false, "the handler's no");
+  assert.equal(asked.length, 2);
+  assert.equal(asked[0][0], text, "the segments reach the handler as given");
+  assert.equal(asked[0][1], reg().copies.get("p1"), "with the asking copy's record");
+});
+
 test("register refuses a name outside the grammar, a name that is no string, a run that is no function and another plugin's live name", () => {
   const w = world();
   const p1 = host(w, "p1");
   const p2 = host(w, "p2");
-  for (const name of ["Jira", "1a", "-a", "a b", "", "a_b", "ä"]) assert.equal(p1.lc.register(cmd(name, [])), false, name);
+  for (const name of ["Demo", "1a", "-a", "a b", "", "a_b", "ä"]) assert.equal(p1.lc.register(cmd(name, [])), false, name);
   for (const name of [undefined, null, 1, {}]) assert.equal(p1.lc.register(/** @type {any} */ ({ name, description: "d", run() {} })), false, String(name));
   assert.equal(p1.lc.register(/** @type {any} */ ({ name: "ok", description: "d", run: "no" })), false);
   assert.equal(p1.lc.register(/** @type {any} */ (null)), false);
@@ -290,33 +304,38 @@ test("a copy that stops hearing events without off() blocks no other copy", asyn
 
 test("a plugin that reloads without off() keeps one copy record and runs a command once", async () => {
   const w = world();
-  w.line("L", "!jira k");
+  w.line("L", "!demo k");
   const old = host(w, "p1");
   /** @type {Array<[string, string]>} */ const r1 = [];
   /** @type {Array<[string, string]>} */ const r2 = [];
-  old.lc.register(cmd("jira", r1));
+  old.lc.register(cmd("demo", r1));
   const now = host(w, "p1");
   assert.equal(reg().copies.size, 1);
   assert.equal(old.handlers[0].off, true, "the join removed the old listener");
-  assert.equal(now.lc.register(cmd("jira", r2)), true);
+  assert.equal(now.lc.register(cmd("demo", r2)), true);
   await w.enter("L");
   assert.deepEqual([r1.length, r2.length], [0, 1]);
   assert.equal(w.reads, 1);
 });
 
-test("a reloaded plugin joins before the old instance's off(): the new commands and record stay", async () => {
+test("a reloaded plugin joins before the old instance's off(): the new commands, record and list stay", async () => {
   const w = world();
-  w.line("L", "!jira k");
+  w.line("L", "!demo k");
   const old = host(w, "p1");
-  old.lc.register(cmd("jira", []));
+  old.lc.register(cmd("demo", []));
   const now = host(w, "p1");
   /** @type {Array<[string, string]>} */ const runs = [];
-  now.lc.register(cmd("jira", runs));
+  now.lc.register(cmd("demo", runs));
+  w.line("M", "!");
+  await w.enter("M", {}, [now]);
+  assert.equal(now.dropdowns.length, 1, "the new record opened a list");
   const record = reg().copies.get("p1");
   old.lc.off();
   assert.equal(reg().copies.get("p1"), record);
   assert.equal(reg().handler, record.handler);
-  assert.equal(now.lc.claimsLine(seg("!jira k")), true);
+  assert.equal(now.dropdowns[0].destroyed, false, "the new record's list stays");
+  assert.equal(reg().list.dropdown, now.dropdowns[0]);
+  assert.equal(now.lc.claimsLine(seg("!demo k")), true);
   await w.enter("L");
   assert.deepEqual(runs, [["k", "L"]]);
 });
@@ -358,7 +377,7 @@ test("after off(), claimsLine and register return false, also while another copy
 
 test("a handler that throws before its first await causes no unhandled rejection", async () => {
   const w = world();
-  w.line("L", "!jira k");
+  w.line("L", "!demo k");
   const h = host(w, "p1");
   reg().handler = { ...reg().handler, handle() { throw new Error("sync"); } };
   await assert.doesNotReject(h.handlers[0].fn(w.event("L")));
@@ -368,9 +387,9 @@ test("a handler that throws before its first await causes no unhandled rejection
 
 test("a command's rejection is swallowed and the claim still ends", async () => {
   const w = world();
-  w.line("L", "!jira k");
+  w.line("L", "!demo k");
   const h = host(w, "p1");
-  h.lc.register({ name: "jira", description: "d", run: async () => { throw new Error("boom"); } });
+  h.lc.register({ name: "demo", description: "d", run: async () => { throw new Error("boom"); } });
   await assert.doesNotReject(w.enter("L"));
   assert.ok(Number.isFinite([...reg().claimed.values()][0]));
 });
@@ -379,12 +398,12 @@ test("claims: an ended claim older than 10 s is dropped, one within 10 s or stil
   let now = 1000;
   mock.method(performance, "now", () => now);
   const w = world();
-  w.line("L", "!jira k");
+  w.line("L", "!demo k");
   w.line("S", "!slow k");
   const p1 = host(w, "p1");
   const p2 = host(w, "p2");
   /** @type {Array<[string, string]>} */ const runs = [];
-  p1.lc.register(cmd("jira", runs));
+  p1.lc.register(cmd("demo", runs));
   /** @type {() => void} */ let finish = () => {};
   p1.lc.register(cmd("slow", runs, () => new Promise((r) => { finish = () => r(undefined); })));
   const ev = w.event("L");
@@ -431,22 +450,22 @@ test("a hidden predicate of any live copy stops every plugin's command on its co
 
 test("a registry of the old shape upgrades in place: its commands are never live and their names are free", async () => {
   const w = world();
-  w.line("L", "!jira k");
+  w.line("L", "!demo k");
   /** @type {Array<[string, string]>} */ const old = [];
-  const legacy = { version: 1, commands: new Map([["jira", { name: "jira", description: "d", plugin: "p0", run: cmd("jira", old).run, version: 1 }]]), hidden: new Map() };
+  const legacy = { version: 1, commands: new Map([["demo", { name: "demo", description: "d", plugin: "p0", run: cmd("demo", old).run, version: 1 }]]), hidden: new Map() };
   /** @type {any} */ (globalThis)[REGISTRY] = legacy;
   const h = host(w, "p1");
   assert.equal(reg(), legacy, "the same object");
-  assert.equal(h.lc.claimsLine(seg("!jira k")), false);
+  assert.equal(h.lc.claimsLine(seg("!demo k")), false);
   await w.enter("L");
   assert.deepEqual(old, []);
   /** @type {Array<[string, string]>} */ const runs = [];
-  assert.equal(h.lc.register(cmd("jira", runs)), true);
+  assert.equal(h.lc.register(cmd("demo", runs)), true);
   await w.enter("L");
   assert.deepEqual([old.length, runs.length], [0, 1]);
 });
 
-test("a leave that throws, at off() or at a reload, still removes the copy record, elects the next handler and leaves no live command", async () => {
+test("a leave that throws, at off() or at a reload, still removes the copy record, elects the next handler and leaves no live, listed or name-holding command", async () => {
   for (const how of ["off", "reload"]) {
     delete /** @type {any} */ (globalThis)[REGISTRY];
     const w = world();
@@ -455,6 +474,7 @@ test("a leave that throws, at off() or at a reload, still removes the copy recor
     const p2 = host(w, "p2", { mod: v2 });
     /** @type {Array<[string, string]>} */ const runs = [];
     p2.lc.register(cmd("one", runs));
+    p1.lc.register(cmd("two", []));
     reg().handler.leave = () => { throw new Error("leave"); };
     if (how === "off") p2.lc.off();
     else host(w, "p2"); // reload at version 1 without off()
@@ -462,6 +482,9 @@ test("a leave that throws, at off() or at a reload, still removes the copy recor
     assert.equal(p1.lc.claimsLine(seg("!one x")), false, how);
     await w.enter("L");
     assert.deepEqual(runs, [], how);
+    w.line("M", "!");
+    await w.enter("M", {}, [p1]);
+    assert.deepEqual(p1.dropdowns[0].opts.options.map((/** @type {any} */ o) => o.label), ["!two: does two"], `${how}: the departed copy's command is not listed`);
     assert.equal(p1.lc.register(cmd("one", [])), true, `${how}: the name is free`);
     assert.equal(reg().handler.version, 1, how);
     assert.equal(reg().handler, reg().copies.get(how === "off" ? "p1" : "p2").handler, how);
@@ -500,14 +523,19 @@ test("an events.on that throws leaves no registry key on a first join and no new
   assert.deepEqual(Object.keys(reg()), ["commands"]);
 });
 
-test("a plugin at a higher version reloads at a lower version without off(): the old listener, commands and handler go", async () => {
+test("a plugin at a higher version reloads at a lower version without off(): the old listener, commands, handler and list go", async () => {
   const w = world();
   w.line("L", "!one x");
+  w.line("M", "!");
   const old = host(w, "p1", { mod: v2 });
   /** @type {Array<[string, string]>} */ const r1 = [];
   old.lc.register(cmd("one", r1));
+  await w.enter("M", {}, [old]);
+  assert.equal(old.dropdowns.length, 1, "the old copy opened a list");
   const now = host(w, "p1");
   assert.equal(old.handlers[0].off, true);
+  assert.equal(old.dropdowns[0].destroyed, true, "the old list went");
+  assert.equal(reg().list, null);
   assert.equal(reg().handler.version, 1);
   assert.equal(reg().handler, reg().copies.get("p1").handler);
   assert.equal(old.lc.claimsLine(seg("!one x")), false);
@@ -730,18 +758,22 @@ test("a lone ! with no panel element opens no list and keeps the open one", asyn
   assert.equal(p1.dropdowns[0].destroyed, false, "the open list stays");
 });
 
-test("a pick of another plugin's command re-reads the line and writes !name through that plugin's writer with the list's segments as expected", async () => {
-  const w = world();
-  w.line("L", "!");
-  const p1 = host(w, "p1");
-  const p2 = host(w, "p2");
-  p2.lc.register(cmd("two", []));
-  await w.enter("L", {}, [p1]);
-  const reads = w.reads;
-  await pick(p1.dropdowns[0], "two");
-  assert.deepEqual(p2.writes, [["L", "!two", seg("!")]]);
-  assert.deepEqual(p1.writes, [], "never through the listing copy's writer");
-  assert.equal(w.reads, reads + 1, "one re-read at pick time");
+test("a pick of another plugin's command re-reads the line and writes !name through that plugin's writer with the list's segments as expected, whichever copy passes the Enter", async () => {
+  for (const [passing, owning] of [["p1", "p2"], ["p2", "p1"]]) {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!");
+    const hosts = { p1: host(w, "p1"), p2: host(w, "p2") };
+    const lister = hosts[/** @type {"p1" | "p2"} */ (passing)];
+    const owner = hosts[/** @type {"p1" | "p2"} */ (owning)];
+    owner.lc.register(cmd("two", []));
+    await w.enter("L", {}, [lister]);
+    const reads = w.reads;
+    await pick(lister.dropdowns[0], "two");
+    assert.deepEqual(owner.writes, [["L", "!two", seg("!")]], `${passing} passes, ${owning} owns`);
+    assert.deepEqual(lister.writes, [], "never through the listing copy's writer");
+    assert.equal(w.reads, reads + 1, "one re-read at pick time");
+  }
 });
 
 test("a pick after the line moved to another record or went writes nothing", async () => {
@@ -794,6 +826,17 @@ test("a pick of a command whose plugin left after the list opened writes nothing
   p2.lc.off();
   await pick(p1.dropdowns[0], "two");
   assert.deepEqual([...p1.writes, ...p2.writes], []);
+});
+
+test("a pick writes after its own plugin registers the command's name again while the list is open", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1");
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  assert.equal(p1.lc.register(cmd("one", [])), true, "the same plugin replaces its command");
+  await pick(p1.dropdowns[0], "one");
+  assert.deepEqual(p1.writes, [["L", "!one", seg("!")]]);
 });
 
 test("a pick acts only while its list is the open one, and only once", async () => {
