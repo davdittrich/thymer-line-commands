@@ -93,13 +93,64 @@ async function handle(ev, copy) {
   }
 }
 
+/** Closes the open list. A dropdown that fails to close is the host's: the list is gone either way. @param {Registry} reg */
+function closeList(reg) {
+  const list = reg.list;
+  reg.list = null;
+  try { list?.dropdown.destroy(); } catch { /* the list is gone either way */ }
+}
+
+/**
+ * A pick acts only while its list is the open one, and closes it first. It re-reads the line through the picked
+ * command's own copy and writes through that copy's writer with the segments the list kept as `expected`, so a writer
+ * that honours `expected` refuses a line edited since the list opened. The whole pick runs in one promise chain, so a
+ * writer that throws or rejects ends it quietly: the module has no status channel, and a command reports its own errors.
+ * @param {NonNullable<Registry["list"]>} list @param {Command} cmd @param {{ guid: string, recordGuid: string | undefined, segments: PluginLineItemSegment[] }} at
+ */
+function pick(list, cmd, at) {
+  const reg = registry();
+  if (reg.list !== list) return Promise.resolve();
+  closeList(reg);
+  return Promise.resolve().then(async () => {
+    const c = cmd.copy;
+    const fresh = c && await c.data.getLineItem(at.guid);
+    if (!c || !fresh || fresh.record?.guid !== at.recordGuid) return;
+    // Checked after the read: the command or its plugin can leave while the line is read.
+    if (reg.commands.get(cmd.name) !== cmd || !live(reg, c, list.copy)) return;
+    await c.write(at.guid, `!${cmd.name}`, at.segments);
+  }).catch(() => {});
+}
+
+/**
+ * A lone "!" opens a list of every live command and closes the open one. It opens through the ui of the asking copy
+ * while that record is live, else through its plugin's current record; with neither, no live command or no panel
+ * element, nothing opens and the open list stays.
+ * @param {Registry} reg @param {PluginLineItem} line @param {Copy} copy
+ */
+function openList(reg, line, copy) {
+  const commands = [...reg.commands.values()].filter((c) => live(reg, c.copy, copy));
+  const owner = live(reg, copy, copy) ? copy : reg.copies.get(copy.plugin);
+  if (!commands.length || !owner || !live(reg, owner, copy)) return;
+  const attachedTo = owner.ui.getActivePanel()?.getElement();
+  if (!attachedTo) return;
+  closeList(reg);
+  const at = { guid: line.guid, recordGuid: line.record?.guid, segments: line.segments };
+  /** @type {Registry["list"]} */ const list = { dropdown: /** @type {any} */ (null), copy: owner };
+  list.dropdown = owner.ui.createDropdown({
+    attachedTo,
+    options: commands.map((c) => ({ label: `!${c.name}: ${c.description}`, onSelected: () => pick(list, c, at) })),
+  });
+  reg.list = list;
+}
+
 /** @type {Handler["act"]} */
 async function act(ev, line, copy) {
   const reg = registry();
   if (!line) return;
   if (ev.recordGuid && line.record?.guid !== ev.recordGuid) return; // moved into another record during the read
   const cmd = parse(line.segments);
-  if (!cmd?.name) return; // shortcut: the lone "!" lists nothing yet; the list arrives with the pick rules
+  if (!cmd) return;
+  if (!cmd.name) return openList(reg, line, copy);
   const c = reg.commands.get(cmd.name);
   if (c && live(reg, c.copy, copy)) await c.run(cmd.args, line);
 }
@@ -127,10 +178,7 @@ function register(copy, cmd) {
 function leave(copy) {
   const reg = registry();
   for (const [name, c] of reg.commands) if (c.copy === copy) reg.commands.delete(name);
-  if (reg.list?.copy === copy) {
-    try { reg.list.dropdown.destroy(); } catch { /* a dropdown that fails to close is the host's; the list is gone either way */ }
-    reg.list = null;
-  }
+  if (reg.list?.copy === copy) closeList(reg);
 }
 
 /**
