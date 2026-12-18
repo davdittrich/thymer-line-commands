@@ -4,7 +4,7 @@ The shared line-command protocol for Thymer plugins.
 
 A line whose whole text is `!name` or `!name args` is a line command. It runs when the user presses Enter at its end. Any Thymer plugin can bundle this module, and all bundled copies in one window share one registry. The module imports nothing and has no runtime dependency. It writes no line itself: each plugin passes its own writer.
 
-The package is source, not a runtime plugin. Each plugin's esbuild bundle includes exactly one copy. The Jira plugin is one example consumer.
+The package is source, not a runtime plugin. Each plugin's esbuild bundle includes exactly one copy.
 
 ## Install
 
@@ -41,7 +41,7 @@ lc.off();
 ## Protocol rules
 
 - Line grammar: the line must hold only plain text segments. The joined text must read `!name` or `!name args`. The name matches `[a-z][a-z0-9-]*`. A text segment followed by a link is no command.
-- A lone `!` plus Enter opens one command list. The list holds every command of every live copy. A second lone `!` closes it. A pick writes `!name` into the line.
+- A lone `!` plus Enter opens one command list and closes the list that is open. The list holds every command of every live copy. With no live command, or with no panel element to anchor it, no list opens and the open one stays. A pick writes `!name` into the line.
 - A command runs on Enter only. A pause while typing never runs it.
 - Only local edits count. An event from another user or device runs nothing.
 - Lines that no key press creates (embeds, transclusions, tables, images and similar) run nothing.

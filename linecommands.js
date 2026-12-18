@@ -15,7 +15,7 @@ export const VERSION = 1;
  *   handler: Handler, gone: boolean, off: () => void }} Copy */
 /** @typedef {{ name: string, description: string,
  *   run: (args: string, line: PluginLineItem) => unknown,
- *   copy?: Copy }} Command */   // copy is absent only on a command left by the unreleased build
+ *   copy?: Copy }} Command */   // copy is absent on a command from a registry made before copy records existed
 /** @typedef {{ version: number,
  *   handle: (ev: PluginEventLineItem, copy: Copy) => Promise<void>,
  *   act: (ev: PluginEventLineItem, line: PluginLineItem, copy: Copy) => Promise<void>,
@@ -28,6 +28,8 @@ export const VERSION = 1;
  *   handler: Handler | null,
  *   claimed: Map<string, number>,
  *   list: { dropdown: PluginDropdown, copy: Copy } | null }} Registry */
+/** @typedef {{ guid: string, recordGuid: string | undefined, segments: PluginLineItemSegment[] }} Snapshot
+ *   The line a list opened on, as it read: a pick re-reads the line and writes against these segments. */
 
 /** The handler's methods take all state from their arguments and this registry, never from the copy that installed them. */
 const registry = () => /** @type {Registry} */ (/** @type {any} */ (globalThis)[Symbol.for("thymer.lineCommands")]);
@@ -73,14 +75,14 @@ async function handle(ev, copy) {
   const reg = registry();
   const guid = ev.lineItemGuid;
   if (!ev.source?.isLocal || !guid || !live(reg, copy, copy)) return;
-  const type = /** @type {any} */ (ev).type;
-  if (type != null && NOT_TYPED.has(type)) return;
+  const e = /** @type {any} */ (ev);
+  if (e.type != null && NOT_TYPED.has(e.type)) return;
   // Claim before the first await: in the window's one thread, two copies can never both take one Enter.
   prune(reg.claimed, performance.now());
   if (reg.claimed.has(guid)) return;
   reg.claimed.set(guid, Infinity);
   try {
-    const at = /** @type {any} */ (ev).afterGuid ?? /** @type {any} */ (ev).parentGuid;
+    const at = e.afterGuid ?? e.parentGuid;
     if (!at) return;
     for (const c of reg.copies.values()) {
       if (!c.isHidden || !live(reg, c, copy)) continue;
@@ -105,19 +107,20 @@ function closeList(reg) {
  * command's own copy and writes through that copy's writer with the segments the list kept as `expected`, so a writer
  * that honours `expected` refuses a line edited since the list opened. The whole pick runs in one promise chain, so a
  * writer that throws or rejects ends it quietly: the module has no status channel, and a command reports its own errors.
- * @param {NonNullable<Registry["list"]>} list @param {Command} cmd @param {{ guid: string, recordGuid: string | undefined, segments: PluginLineItemSegment[] }} at
+ * It reads the copy record as plain data; the rules stay in the handler so a newer release can fix them.
+ * @param {NonNullable<Registry["list"]>} list @param {Command} cmd @param {Snapshot} snap
  */
-function pick(list, cmd, at) {
+function pick(list, cmd, snap) {
   const reg = registry();
   if (reg.list !== list) return Promise.resolve();
   closeList(reg);
   return Promise.resolve().then(async () => {
-    const c = cmd.copy;
-    const fresh = c && await c.data.getLineItem(at.guid);
-    if (!c || !fresh || fresh.record?.guid !== at.recordGuid) return;
+    const copy = cmd.copy;
+    const fresh = copy && await copy.data.getLineItem(snap.guid);
+    if (!copy || !fresh || fresh.record?.guid !== snap.recordGuid) return;
     // Checked after the read: the command or its plugin can leave while the line is read.
-    if (reg.commands.get(cmd.name) !== cmd || !live(reg, c, list.copy)) return;
-    await c.write(at.guid, `!${cmd.name}`, at.segments);
+    if (reg.commands.get(cmd.name)?.copy !== copy || !live(reg, copy, list.copy)) return;
+    await copy.write(snap.guid, `!${cmd.name}`, snap.segments);
   }).catch(() => {});
 }
 
@@ -134,11 +137,11 @@ function openList(reg, line, copy) {
   const attachedTo = owner.ui.getActivePanel()?.getElement();
   if (!attachedTo) return;
   closeList(reg);
-  const at = { guid: line.guid, recordGuid: line.record?.guid, segments: line.segments };
+  /** @type {Snapshot} */ const snap = { guid: line.guid, recordGuid: line.record?.guid, segments: line.segments };
   /** @type {Registry["list"]} */ const list = { dropdown: /** @type {any} */ (null), copy: owner };
   list.dropdown = owner.ui.createDropdown({
     attachedTo,
-    options: commands.map((c) => ({ label: `!${c.name}: ${c.description}`, onSelected: () => pick(list, c, at) })),
+    options: commands.map((c) => ({ label: `!${c.name}: ${c.description}`, onSelected: () => pick(list, c, snap) })),
   });
   reg.list = list;
 }
@@ -150,7 +153,7 @@ async function act(ev, line, copy) {
   if (ev.recordGuid && line.record?.guid !== ev.recordGuid) return; // moved into another record during the read
   const cmd = parse(line.segments);
   if (!cmd) return;
-  if (!cmd.name) return openList(reg, line, copy);
+  if (!cmd.name) { openList(reg, line, copy); return; }
   const c = reg.commands.get(cmd.name);
   if (c && live(reg, c.copy, copy)) await c.run(cmd.args, line);
 }
