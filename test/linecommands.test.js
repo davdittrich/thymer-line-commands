@@ -1,266 +1,619 @@
 // @ts-check
-// The shared line-command protocol: "!name args" plus Enter. Each test builds
-// one fake page (a map of lines) and one host per fake plugin; a host has its own events, ui and
-// write, like a plugin's bundled copy of the module, and all of them share the one registry.
+// Seam 1: the package interface driven by a fake Thymer host. One world holds the page (lines by guid,
+// each in a record) and counts every line read; each host is one plugin's bundled copy of the module
+// with its own events, ui, data and writer, and all copies share the one registry on globalThis.
 
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, afterEach, before, mock } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createLineCommands, parse, textOf } from "../linecommands.js";
+import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import * as v1 from "../linecommands.js";
 
 const REGISTRY = Symbol.for("thymer.lineCommands");
+const reg = () => /** @type {any} */ (globalThis)[REGISTRY];
 beforeEach(() => { delete /** @type {any} */ (globalThis)[REGISTRY]; });
+afterEach(() => { mock.restoreAll(); });
 
-/** @param {string} guid @param {string} text */
-const mkLine = (guid, text) => ({ guid, segments: [{ type: "text", text }] });
+/** A copy of the module with its VERSION line rewritten, loaded from a temporary directory. @param {number} version */
+async function moduleAt(version) {
+  const src = readFileSync(new URL("../linecommands.js", import.meta.url), "utf8");
+  const out = src.replace(/^export const VERSION = 1;$/m, `export const VERSION = ${version};`);
+  assert.notEqual(out, src, "the VERSION line was rewritten");
+  const file = join(mkdtempSync(join(tmpdir(), "linecommands-")), "linecommands.js");
+  writeFileSync(file, out);
+  return import(pathToFileURL(file).href);
+}
+/** @type {any} */ let v2;
+before(async () => { v2 = await moduleAt(2); });
 
-/** A page: the lines by guid, and the data seam the module reads through. @param {Record<string, string>} texts */
-function page(texts) {
-  /** @type {Map<string, any>} */ const lines = new Map(Object.entries(texts).map(([g, t]) => [g, mkLine(g, t)]));
-  return { lines, data: { getLineItem: async (/** @type {string} */ g) => lines.get(g) ?? null } };
+/** One window: the page and the hosts that hear its events. */
+function world() {
+  /** @type {Map<string, any>} */ const lines = new Map();
+  /** @type {any[]} */ const hosts = [];
+  /** @type {Promise<void> | null} */ let gate = null;
+  let n = 0;
+  const w = {
+    lines, hosts, reads: 0,
+    /** @param {string} guid @param {string | any[]} text @param {string} [record] */
+    line(guid, text, record = "n1") {
+      lines.set(guid, { guid, type: "text", record: { guid: record }, segments: typeof text === "string" ? [{ type: "text", text }] : text });
+    },
+    /** Holds every line read started from now until the returned release runs. */
+    hold() {
+      /** @type {() => void} */ let release = () => {};
+      gate = new Promise((r) => { release = r; });
+      return () => { gate = null; release(); };
+    },
+    /** A data seam of one copy: every read counts in the world. */
+    data() {
+      return { getLineItem: async (/** @type {string} */ g) => { w.reads++; if (gate) await gate; return lines.get(g) ?? null; } };
+    },
+    /** One event, delivered to each host at once, as Thymer starts every listener in one turn. @param {Record<string, any>} ev @param {any[]} [to] */
+    deliver(ev, to = hosts.filter((h) => h.hearing)) {
+      return Promise.all(to.map((h) => h.deliver(ev)));
+    },
+    /** A local Enter on the line `after`: one fresh lineItemGuid shared by every host that hears it. @param {string} after @param {Record<string, any>} [o] @param {any[]} [to] */
+    enter(after, o = {}, to) {
+      return w.deliver(w.event(after, o), to);
+    },
+    /** @param {string | null} after @param {Record<string, any>} [o] */
+    event(after, o = {}) {
+      return { source: { isLocal: true }, lineItemGuid: `new${++n}`, afterGuid: after, parentGuid: null, type: "text", recordGuid: (after && lines.get(after)?.record.guid) ?? "n1", collectionGuid: "c1", ...o };
+    },
+  };
+  return w;
 }
 
 /**
- * One plugin's copy of the module on the page: its own event capture, ui and write.
- * @param {ReturnType<typeof page>} pg @param {string} plugin @param {{ version?: number, element?: any, isHidden?: (collectionGuid: string | null) => boolean }} [o]
+ * One plugin's copy on the page. A listener added without the `collection` option hears only the plugin's own collection, as the SDK does.
+ * @param {ReturnType<typeof world>} w @param {string} plugin
+ * @param {{ mod?: any, workspace?: string, isHidden?: (collectionGuid: string | null) => boolean, events?: Record<string, any> }} [o]
  */
-function host(pg, plugin, { version, element = {}, isHidden } = {}) {
+function host(w, plugin, { mod = v1, workspace = "w1", isHidden, events: over = {} } = {}) {
   /** @type {Array<{ name: string, fn: (ev: any) => any, opts: any, off: boolean }>} */ const handlers = [];
-  /** @type {any[]} */ const dropdowns = [];
-  /** @type {Array<[string, string]>} */ const writes = [];
-  const events = { on: (/** @type {string} */ name, /** @type {any} */ fn, /** @type {any} */ opts) => handlers.push({ name, fn, opts, off: false }) - 1, off: (/** @type {number} */ id) => { handlers[id].off = true; } };
-  const ui = {
-    getActivePanel: () => ({ getElement: () => element }),
-    createDropdown: (/** @type {any} */ o) => { const d = { o, destroyed: false, destroy() { d.destroyed = true; } }; dropdowns.push(d); return d; },
+  /** @type {any[]} */ const writes = [];
+  const own = `own-${plugin}`;
+  const events = {
+    on: (/** @type {string} */ name, /** @type {any} */ fn, /** @type {any} */ opts) => String(handlers.push({ name, fn, opts, off: false }) - 1),
+    off: (/** @type {string} */ id) => { handlers[Number(id)].off = true; },
+    ...over,
   };
-  const write = async (/** @type {string} */ g, /** @type {string} */ t) => (writes.push([g, t]), true);
-  const lc = createLineCommands({ events: /** @type {any} */ (events), ui: /** @type {any} */ (ui), data: /** @type {any} */ (pg.data), plugin, write, version, isHidden });
-  /** Delivers one event to this plugin's live handlers and waits for them. @param {string} name @param {Record<string, any>} ev */
-  const fire = async (name, ev) => { await Promise.all(handlers.filter((h) => h.name === name && !h.off).map((h) => h.fn({ source: { isLocal: true }, ...ev }))); };
-  /** @param {string} after the line the new line comes after @param {string} [collectionGuid] */
-  const enter = (after, collectionGuid) => fire("lineitem.created", { lineItemGuid: "new", afterGuid: after, parentGuid: null, type: "text", collectionGuid });
-  return { lc, handlers, dropdowns, writes, fire, enter };
+  const ui = { getActivePanel: () => ({ getElement: () => ({}) }), createDropdown: () => ({ destroy() {} }) };
+  const write = async (/** @type {string} */ g, /** @type {string} */ t, /** @type {any} */ expected) => (writes.push([g, t, expected]), true);
+  const lc = mod.createLineCommands({ events, ui, data: w.data(), plugin, workspace, write, isHidden });
+  const h = {
+    lc, handlers, writes, hearing: true,
+    /** @param {Record<string, any>} ev */
+    deliver: (ev) => Promise.all(handlers.filter((x) => x.name === "lineitem.created" && !x.off && (x.opts?.collection === "*" || ev.collectionGuid === own)).map((x) => x.fn(ev))),
+  };
+  w.hosts.push(h);
+  return h;
 }
 
-/** A command whose runs are recorded; `onRun` may edit the page like the real command does. @param {string} name @param {Array<[string, any]>} runs @param {(line: any) => void} [onRun] */
-const cmd = (name, runs, onRun) => ({ name, description: `does ${name}`, run: (/** @type {string} */ args, /** @type {any} */ line) => { runs.push([args, line.guid]); onRun?.(line); } });
+/** A command whose runs are recorded; `onRun` may edit the line like a real command. @param {string} name @param {Array<[string, string]>} runs @param {(line: any) => unknown} [onRun] */
+const cmd = (name, runs, onRun) => ({ name, description: `does ${name}`, run: (/** @type {string} */ args, /** @type {any} */ line) => { runs.push([args, line.guid]); return onRun?.(line); } });
+/** @param {string} text */
+const seg = (text) => [{ type: "text", text }];
 
-test("parse reads !name args and the lone !, and refuses every other text", () => {
-  assert.deepEqual(parse("!jira ABC-123"), { name: "jira", args: "ABC-123" });
-  assert.deepEqual(parse("!jira ABC-123 complete"), { name: "jira", args: "ABC-123 complete" });
-  assert.deepEqual(parse("!jira"), { name: "jira", args: "" });
-  assert.deepEqual(parse("!jira   x  "), { name: "jira", args: "x" });
-  assert.deepEqual(parse("!"), { name: null, args: "" });
-  for (const text of ["!Jira x", "! jira", "text !jira x", "jira", "", "!1a", "!jira\nx"]) assert.equal(parse(text), null, JSON.stringify(text));
-  assert.equal(textOf([{ type: "text", text: "!a " }, { type: "text", text: "b" }]), "!a b");
-  assert.equal(textOf([{ type: "text", text: "!a" }, { type: "linkobj", text: {} }]), null, "a line with a link is no command");
-});
-
-test("run fires once on the created event of the command line, with its args and line", async () => {
-  const pg = page({ L: "!jira ABC-123" });
-  const h = host(pg, "p1");
-  /** @type {Array<[string, any]>} */ const runs = [];
-  assert.notEqual(h.lc.register(cmd("jira", runs)), false);
-  await h.enter("L");
+test("an Enter after a command line runs it once with its args and line, through one listener for every collection", async () => {
+  const w = world();
+  w.line("L", "!jira ABC-123");
+  const h = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  assert.equal(h.lc.register(cmd("jira", runs)), true);
+  await w.enter("L");
   assert.deepEqual(runs, [["ABC-123", "L"]]);
-  assert.deepEqual(h.handlers.map((x) => x.name), ["lineitem.created"], "no listener on updated events");
+  assert.deepEqual(h.handlers.map((x) => x.name), ["lineitem.created"]);
   assert.equal(h.handlers[0].opts.collection, "*");
 });
 
-test("an unregistered name, a text that is no command and a non-local event run nothing", async () => {
-  const pg = page({ A: "!other x", B: "see !jira x", C: "!jira x", D: "!Jira x" });
-  const h = host(pg, "p1");
-  /** @type {Array<[string, any]>} */ const runs = [];
+test("Enter and claimsLine read one parse rule over plain-text segments", async () => {
+  const w = world();
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("jira", runs));
+  const yes = [["!jira", ""], ["!jira ABC-1", "ABC-1"], ["!jira ABC-1 complete", "ABC-1 complete"], ["!jira   x  ", "x"]];
+  for (const [text, args] of yes) {
+    assert.equal(p2.lc.claimsLine(seg(text)), true, text);
+    w.line("L", text);
+    runs.length = 0;
+    await w.enter("L");
+    assert.deepEqual(runs, [[args, "L"]], text);
+  }
+  const two = [{ type: "text", text: "!jira " }, { type: "text", text: "ABC-1" }];
+  assert.equal(p2.lc.claimsLine(two), true, "two plain-text segments");
+  w.line("T", two);
+  runs.length = 0;
+  await w.enter("T");
+  assert.deepEqual(runs, [["ABC-1", "T"]]);
+  const no = ["!", "!nope x", "!jiraa", "x !jira", " !jira", "!Jira", "! jira", "!1a", "!jira\nx", "ABC-1", ""];
+  const link = [{ type: "text", text: "!jira " }, { type: "linkobj", text: { link: "u", title: "t" } }];
+  runs.length = 0;
+  for (const segments of [...no.map(seg), link]) {
+    assert.equal(p2.lc.claimsLine(segments), false, JSON.stringify(segments));
+    w.line("N", segments);
+    await w.enter("N");
+  }
+  assert.deepEqual(runs, [], "no command ran");
+  assert.equal(p2.lc.claimsLine(/** @type {any} */ (null)), false);
+});
+
+test("an unknown name, a non-local event, an updated event and a gone line run nothing", async () => {
+  const w = world();
+  w.line("A", "!other x");
+  w.line("C", "!jira x");
+  const h = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const runs = [];
   h.lc.register(cmd("jira", runs));
-  for (const g of ["A", "B", "D"]) await h.enter(g);
-  await h.fire("lineitem.created", { source: { isLocal: false }, afterGuid: "C", parentGuid: null });
-  await h.fire("lineitem.updated", { afterGuid: "C", lineItemGuid: "C" });
-  await h.enter("gone"); // a line that no longer exists
+  await w.enter("A");
+  await w.enter("C", { source: { isLocal: false } });
+  await Promise.all(h.handlers.map((x) => x.fn({ ...w.event("C"), name: "lineitem.updated" }))).catch(() => {});
+  runs.length = 0;
+  await w.enter("gone");
   assert.deepEqual(runs, []);
-  await h.enter("C"); // positive control: the same shape, local and created
+  await w.enter("C"); // positive control
   assert.deepEqual(runs, [["x", "C"]]);
 });
 
-test("after a run the line is the link, so a later created event with that afterGuid runs nothing (F8)", async () => {
-  const pg = page({ L: "!jira ABC-1" });
-  const h = host(pg, "p1");
-  /** @type {Array<[string, any]>} */ const runs = [];
-  h.lc.register(cmd("jira", runs, (line) => { line.segments = [{ type: "linkobj", text: { link: "u", title: "ABC-1 t" } }]; }));
-  await h.enter("L");
-  await h.enter("L"); // the transclusion child, then the next Enter, both name L
-  await h.fire("lineitem.created", { afterGuid: null, parentGuid: "L" });
-  assert.equal(runs.length, 1, "fires once per line");
+test("a line the command changed runs nothing on later Enters that name it", async () => {
+  const w = world();
+  w.line("L", "!jira ABC-1");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  host(w, "p1").lc.register(cmd("jira", runs, (line) => { line.segments = [{ type: "linkobj", text: {} }]; }));
+  await w.enter("L");
+  await w.enter("L");
+  await w.enter(null, { parentGuid: "L" });
+  assert.equal(runs.length, 1);
 });
 
-test("a created event with parentGuid = the command line and afterGuid null fires once (F5)", async () => {
-  const pg = page({ L: "!jira ABC-1", P: "plain parent" });
-  const h = host(pg, "p1");
-  /** @type {Array<[string, any]>} */ const runs = [];
+test("an Enter names its command line by afterGuid, else parentGuid; without both, or without lineItemGuid, nothing runs", async () => {
+  const w = world();
+  w.line("L", "!jira ABC-1");
+  w.line("P", "plain parent");
+  const h = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const runs = [];
   h.lc.register(cmd("jira", runs));
-  await h.fire("lineitem.created", { afterGuid: null, parentGuid: "P" }); // the first child of an ordinary line
-  await h.fire("lineitem.created", { afterGuid: null, parentGuid: null });
+  await w.enter(null, { parentGuid: "P" });
+  await w.enter(null, { parentGuid: null });
+  await w.enter("L", { lineItemGuid: undefined });
+  await w.enter("L", { lineItemGuid: null });
   assert.deepEqual(runs, []);
-  await h.fire("lineitem.created", { afterGuid: null, parentGuid: "L" });
+  assert.equal(w.reads, 1, "only the plain parent was read");
+  await w.enter(null, { parentGuid: "L" });
   assert.deepEqual(runs, [["ABC-1", "L"]]);
 });
 
-test("two plugins share one registry and each runs only its own names", async () => {
-  const pg = page({ A: "!one x", B: "!two y" });
-  const p1 = host(pg, "p1");
-  const p2 = host(pg, "p2");
-  /** @type {Array<[string, any]>} */ const r1 = [];
-  /** @type {Array<[string, any]>} */ const r2 = [];
+test("two copies hear one Enter: the command runs once, with one line read, whichever plugin registered it", async () => {
+  const w = world();
+  w.line("A", "!one x");
+  w.line("B", "!two y");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const r1 = [];
+  /** @type {Array<[string, string]>} */ const r2 = [];
   p1.lc.register(cmd("one", r1));
   p2.lc.register(cmd("two", r2));
-  for (const g of ["A", "B"]) await Promise.all([p1.enter(g), p2.enter(g)]); // Thymer delivers each event to both
-  assert.deepEqual(r1, [["x", "A"]]);
-  assert.deepEqual(r2, [["y", "B"]]);
+  await w.enter("A");
+  assert.equal(w.reads, 1);
+  await w.enter("B", {}, [p1]); // only the other plugin's copy hears it
+  assert.equal(w.reads, 2);
+  assert.deepEqual([r1, r2], [[["x", "A"]], [["y", "B"]]]);
 });
 
-test("a name another plugin holds gives false; the same guid replaces its entry (F6)", async () => {
-  const pg = page({ L: "!jira k" });
-  const p1 = host(pg, "p1");
-  const p2 = host(pg, "p2");
-  /** @type {Array<[string, any]>} */ const r1 = [];
-  /** @type {Array<[string, any]>} */ const r2 = [];
-  /** @type {Array<[string, any]>} */ const r3 = [];
-  assert.equal(typeof p1.lc.register(cmd("jira", r1)), "function");
-  assert.equal(p2.lc.register(cmd("jira", r2)), false);
-  const reload = host(pg, "p1"); // a hot reload or a dev copy: the same guid
-  assert.equal(typeof reload.lc.register(cmd("jira", r3)), "function");
-  await Promise.all([p1.enter("L"), reload.enter("L")]); // the old copy still listens until its unload
-  assert.deepEqual([r1.length, r2.length, r3.length], [0, 0, 1], "only the copy that holds the entry runs");
-  p1.lc.off(); // the old copy leaves: the new entry stays
-  await reload.enter("L");
-  assert.equal(r3.length, 2);
+test("Enters whose events reach the copies interleaved each run once", async () => {
+  const w = world();
+  w.line("A", "!one x");
+  w.line("B", "!one y");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("one", runs));
+  const release = w.hold();
+  const a = w.event("A");
+  const b = w.event("B");
+  const all = [p1.deliver(a), p1.deliver(b), p2.deliver(a), p2.deliver(b)];
+  release();
+  await Promise.all(all);
+  assert.deepEqual(runs.sort(), [["x", "A"], ["y", "B"]]);
+  assert.equal(w.reads, 2);
 });
 
-test("a loader with a higher version upgrades the registry in place and keeps both plugins' entries", () => {
-  const pg = page({});
-  const p1 = host(pg, "p1", { version: 1 });
-  p1.lc.register(cmd("one", []));
-  const reg = /** @type {any} */ (globalThis)[REGISTRY];
-  const p2 = host(pg, "p2", { version: 2 });
-  p2.lc.register(cmd("two", []));
-  assert.equal(/** @type {any} */ (globalThis)[REGISTRY], reg, "the same object");
-  assert.equal(reg.version, 2);
-  assert.deepEqual([...reg.commands.keys()], ["one", "two"]);
-  host(pg, "p3", { version: 1 }); // a lower version never downgrades
-  assert.equal(reg.version, 2);
+test("register refuses a name outside the grammar, a name that is no string, a run that is no function and another plugin's live name", () => {
+  const w = world();
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  for (const name of ["Jira", "1a", "-a", "a b", "", "a_b", "ä"]) assert.equal(p1.lc.register(cmd(name, [])), false, name);
+  for (const name of [undefined, null, 1, {}]) assert.equal(p1.lc.register(/** @type {any} */ ({ name, description: "d", run() {} })), false, String(name));
+  assert.equal(p1.lc.register(/** @type {any} */ ({ name: "ok", description: "d", run: "no" })), false);
+  assert.equal(p1.lc.register(/** @type {any} */ (null)), false);
+  assert.equal(p1.lc.register(cmd("a-1", [])), true);
+  assert.equal(p2.lc.register(cmd("a-1", [])), false, "another plugin holds it");
+  assert.equal(p1.lc.register(cmd("a-1", [])), true, "the same plugin replaces its command");
 });
 
-test("off removes only this plugin's entries and listener; the other plugin keeps its own (F7)", async () => {
-  const pg = page({ A: "!one x", B: "!two y" });
-  const p1 = host(pg, "p1");
-  const p2 = host(pg, "p2");
-  /** @type {Array<[string, any]>} */ const r1 = [];
-  /** @type {Array<[string, any]>} */ const r2 = [];
-  p1.lc.register(cmd("one", r1));
-  p2.lc.register(cmd("two", r2));
-  p1.lc.off();
-  const reg = /** @type {any} */ (globalThis)[REGISTRY];
-  assert.deepEqual([...reg.commands.keys()], ["two"]);
-  await Promise.all([p1.enter("A"), p2.enter("B")]);
+test("register stores the name, description, run and copy, and no other field", () => {
+  const w = world();
+  const p1 = host(w, "p1");
+  const run = () => {};
+  assert.equal(p1.lc.register(/** @type {any} */ ({ name: "x", description: "d", run, extra: 1, version: 9, plugin: "p9" })), true);
+  const c = reg().commands.get("x");
+  assert.deepEqual(Object.keys(c).sort(), ["copy", "description", "name", "run"]);
+  assert.equal(c.run, run);
+  assert.equal(c.copy, reg().copies.get("p1"));
+});
+
+test("the copy with the higher version supplies the handler, whatever the join order; on a tie the later join", () => {
+  const w = world();
+  host(w, "a", { mod: v2 });
+  host(w, "b");
+  assert.equal(reg().handler.version, 2, "a lower version joining later does not replace it");
+  delete /** @type {any} */ (globalThis)[REGISTRY];
+  host(w, "c");
+  host(w, "d", { mod: v2 });
+  assert.equal(reg().handler.version, 2);
+  delete /** @type {any} */ (globalThis)[REGISTRY];
+  host(w, "e");
+  host(w, "f");
+  assert.equal(reg().handler, reg().copies.get("f").handler, "tie: the later join");
+  assert.notEqual(reg().copies.get("e").handler, reg().copies.get("f").handler, "each copy has its own handler");
+});
+
+test("a copy that stops hearing events without off() blocks no other copy", async () => {
+  const w = world();
+  w.line("A", "!one x");
+  w.line("B", "!two y");
+  const p1 = host(w, "p1", { mod: v2 });
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("one", runs));
+  p2.lc.register(cmd("two", runs));
+  p1.hearing = false; // unloaded without off(): its record and handler stay
+  await w.enter("A");
+  await w.enter("B");
+  assert.deepEqual(runs, [["x", "A"], ["y", "B"]]);
+  assert.equal(w.reads, 2);
+});
+
+test("a plugin that reloads without off() keeps one copy record and runs a command once", async () => {
+  const w = world();
+  w.line("L", "!jira k");
+  const old = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const r1 = [];
+  /** @type {Array<[string, string]>} */ const r2 = [];
+  old.lc.register(cmd("jira", r1));
+  const now = host(w, "p1");
+  assert.equal(reg().copies.size, 1);
+  assert.equal(old.handlers[0].off, true, "the join removed the old listener");
+  assert.equal(now.lc.register(cmd("jira", r2)), true);
+  await w.enter("L");
   assert.deepEqual([r1.length, r2.length], [0, 1]);
-  assert.equal(p1.lc.claims("!one x"), false);
-  assert.equal(p2.lc.claims("!two"), true);
+  assert.equal(w.reads, 1);
 });
 
-test("claims is true for a registered name alone or with a space and args, of any plugin", () => {
-  const pg = page({});
-  const p1 = host(pg, "p1");
-  const p2 = host(pg, "p2");
-  p1.lc.register(cmd("jira", []));
-  for (const text of ["!jira", "!jira ABC-1", "!jira ABC-1 complete"]) assert.equal(p2.lc.claims(text), true, text);
-  for (const text of ["!", "!nope x", "!jiraa", "x !jira", " !jira", "!Jira", "ABC-1"]) assert.equal(p2.lc.claims(text), false, text);
+test("a reloaded plugin joins before the old instance's off(): the new commands and record stay", async () => {
+  const w = world();
+  w.line("L", "!jira k");
+  const old = host(w, "p1");
+  old.lc.register(cmd("jira", []));
+  const now = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  now.lc.register(cmd("jira", runs));
+  const record = reg().copies.get("p1");
+  old.lc.off();
+  assert.equal(reg().copies.get("p1"), record);
+  assert.equal(reg().handler, record.handler);
+  assert.equal(now.lc.claimsLine(seg("!jira k")), true);
+  await w.enter("L");
+  assert.deepEqual(runs, [["k", "L"]]);
 });
 
-test("a lone ! lists every plugin's commands in one dropdown, opened by the derived lister only", async () => {
-  const pg = page({ L: "!" });
-  const element = { id: "panel" };
-  const p1 = host(pg, "p1", { element });
-  const p2 = host(pg, "p2", { element });
-  p1.lc.register(cmd("one", []));
+test("off() of the copy whose handler is installed installs the next best; off() of the last copy leaves none", () => {
+  const w = world();
+  const a = host(w, "a");
+  const b = host(w, "b", { mod: v2 });
+  const c = host(w, "c");
+  assert.equal(reg().handler, reg().copies.get("b").handler);
+  b.lc.off();
+  assert.equal(reg().handler, reg().copies.get("c").handler, "tie between a and c: the later join");
+  c.lc.off();
+  assert.equal(reg().handler, reg().copies.get("a").handler);
+  a.lc.off();
+  assert.equal(reg().handler, null);
+  assert.equal(reg().copies.size, 0);
+});
+
+test("after off(), claimsLine and register return false, also while another copy remains, and the copy's commands go", async () => {
+  const w = world();
+  w.line("A", "!one x");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("one", runs));
   p2.lc.register(cmd("two", []));
-  await Promise.all([p1.enter("L"), p2.enter("L")]);
-  assert.equal(p1.dropdowns.length + p2.dropdowns.length, 1, "one list for the whole page");
-  assert.equal(p1.dropdowns.length, 1, "equal versions: the first registered lists");
-  const d = p1.dropdowns[0];
-  assert.equal(d.o.attachedTo, element);
-  assert.deepEqual(d.o.options.map((/** @type {any} */ o) => o.label), ["!one: does one", "!two: does two"]);
-});
-
-test("the lister is the highest version, then registration order, derived at Enter time with no handover (F7)", async () => {
-  const pg = page({ L: "!" });
-  const old = host(pg, "old", { version: 1 });
-  const fresh = host(pg, "fresh", { version: 2 });
-  const late = host(pg, "late", { version: 2 });
-  old.lc.register(cmd("a", []));
-  fresh.lc.register(cmd("b", []));
-  late.lc.register(cmd("c", []));
-  const all = [old, fresh, late];
-  await Promise.all(all.map((x) => x.enter("L")));
-  assert.deepEqual(all.map((x) => x.dropdowns.length), [0, 1, 0], "highest version wins; the tie goes to the earlier registration");
-  fresh.lc.off(); // unloads with no handover
-  await Promise.all(all.map((x) => x.enter("L")));
-  assert.deepEqual(all.map((x) => x.dropdowns.length), [0, 1, 1], "the next participant lists");
-});
-
-test("selecting a command writes !name into the line through the write parameter and destroys the list", async () => {
-  const pg = page({ L: "!" });
-  const h = host(pg, "p1");
-  h.lc.register(cmd("one", []));
-  h.lc.register(cmd("two", []));
-  await h.enter("L");
-  h.dropdowns[0].o.options[1].onSelected();
-  assert.deepEqual(h.writes, [["L", "!two"]]);
-  assert.equal(h.dropdowns[0].destroyed, true);
-  assert.equal(/** @type {any} */ (pg.lines.get("L")).segments[0].text, "!", "the module itself writes nothing to the page");
-  await h.enter("L");
-  await h.enter("L");
-  assert.deepEqual(h.dropdowns.map((d) => d.destroyed), [true, true, false], "a new list closes the held one");
-  h.lc.off();
-  assert.equal(h.dropdowns[2].destroyed, true, "off destroys the open list");
-});
-
-test("a lone ! with no panel element opens no list", async () => {
-  const pg = page({ L: "!" });
-  const h = host(pg, "p1", { element: null });
-  h.lc.register(cmd("one", []));
-  await h.enter("L");
-  assert.equal(h.dropdowns.length, 0);
-});
-
-test("a created event in a collection any plugin registers as hidden runs no command and opens no list, in every copy", async () => {
-  const pg = page({ A: "!one x", B: "!two y", E: "!" });
-  const p1 = host(pg, "p1", { isHidden: (g) => g === "hidden-col" });
-  const p2 = host(pg, "p2");
-  /** @type {Array<[string, any]>} */ const r1 = [];
-  /** @type {Array<[string, any]>} */ const r2 = [];
-  p1.lc.register(cmd("one", r1));
-  p2.lc.register(cmd("two", r2));
-  for (const g of ["A", "B", "E"]) await Promise.all([p1.enter(g, "hidden-col"), p2.enter(g, "hidden-col")]);
-  assert.deepEqual([r1.length, r2.length], [0, 0]);
-  assert.deepEqual([p1.dropdowns.length, p2.dropdowns.length], [0, 0]);
-  for (const g of ["A", "B", "E"]) await Promise.all([p1.enter(g, "user-col"), p2.enter(g, "user-col")]); // positive control
-  assert.deepEqual([r1.length, r2.length], [1, 1]);
-  assert.equal(p1.dropdowns.length + p2.dropdowns.length, 1);
-});
-
-test("off removes this plugin's hidden predicate, so its collection is a user collection again", async () => {
-  const pg = page({ B: "!two y" });
-  const p1 = host(pg, "p1", { isHidden: (g) => g === "hidden-col" });
-  const p2 = host(pg, "p2");
-  /** @type {Array<[string, any]>} */ const r2 = [];
-  p2.lc.register(cmd("two", r2));
-  const reg = /** @type {any} */ (globalThis)[REGISTRY];
-  await p2.enter("B", "hidden-col");
-  assert.equal(r2.length, 0);
-  assert.equal(typeof reg.hidden.get("p1"), "function");
   p1.lc.off();
-  await p2.enter("B", "hidden-col");
-  assert.equal(r2.length, 1);
-  assert.equal(reg.hidden.has("p1"), false);
+  p1.lc.off(); // a second off() changes nothing
+  assert.equal(p1.lc.claimsLine(seg("!two")), false);
+  assert.equal(p1.lc.register(cmd("three", [])), false);
+  assert.equal(p2.lc.claimsLine(seg("!two")), true);
+  assert.equal(p2.lc.claimsLine(seg("!one x")), false);
+  assert.deepEqual([...reg().commands.keys()], ["two"]);
+  await w.enter("A");
+  assert.deepEqual(runs, []);
+  assert.equal(p2.lc.register(cmd("one", [])), true, "the name is free");
+});
+
+test("a handler that throws before its first await causes no unhandled rejection", async () => {
+  const w = world();
+  w.line("L", "!jira k");
+  const h = host(w, "p1");
+  reg().handler = { ...reg().handler, handle() { throw new Error("sync"); } };
+  await assert.doesNotReject(h.handlers[0].fn(w.event("L")));
+  reg().handler = { ...reg().handler, handle: async () => { throw new Error("async"); } };
+  await assert.doesNotReject(h.handlers[0].fn(w.event("L")));
+});
+
+test("a command's rejection is swallowed and the claim still ends", async () => {
+  const w = world();
+  w.line("L", "!jira k");
+  const h = host(w, "p1");
+  h.lc.register({ name: "jira", description: "d", run: async () => { throw new Error("boom"); } });
+  await assert.doesNotReject(w.enter("L"));
+  assert.ok(Number.isFinite([...reg().claimed.values()][0]));
+});
+
+test("claims: an ended claim older than 10 s is dropped, one within 10 s or still running is kept", async () => {
+  let now = 1000;
+  mock.method(performance, "now", () => now);
+  const w = world();
+  w.line("L", "!jira k");
+  w.line("S", "!slow k");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("jira", runs));
+  /** @type {() => void} */ let finish = () => {};
+  p1.lc.register(cmd("slow", runs, () => new Promise((r) => { finish = () => r(undefined); })));
+  const ev = w.event("L");
+  await p1.deliver(ev);
+  now += 10_000;
+  await p2.deliver(ev); // exactly 10 s after it ended: kept
+  assert.equal(runs.length, 1);
+  now += 1;
+  await p2.deliver(ev); // older than 10 s: dropped, so the unchanged line runs again
+  assert.equal(runs.length, 2);
+  const slow = w.event("S");
+  const first = p1.deliver(slow);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(runs.length, 3, "the slow command runs");
+  now += 60_000;
+  await w.enter("L"); // a later claim prunes the map
+  await p2.deliver(slow); // still running after 60 s: kept
+  assert.equal(runs.length, 4);
+  finish();
+  await first;
+  assert.equal(reg().claimed.get(slow.lineItemGuid), now, "the end time from performance.now()");
+});
+
+test("a hidden predicate of any live copy stops every plugin's command on its collection; a throwing one blocks nothing", async () => {
+  const w = world();
+  w.line("A", "!one x");
+  w.line("B", "!two y");
+  const p1 = host(w, "p1", { isHidden: (g) => g === "hidden-col" });
+  const p2 = host(w, "p2", { isHidden: () => { throw new Error("broken"); } });
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("one", runs));
+  p2.lc.register(cmd("two", runs));
+  await w.enter("A", { collectionGuid: "hidden-col" });
+  await w.enter("B", { collectionGuid: "hidden-col" });
+  assert.deepEqual(runs, []);
+  assert.equal(w.reads, 0, "checked before the read");
+  await w.enter("A", { collectionGuid: "user-col" });
+  await w.enter("B", { collectionGuid: "user-col" });
+  assert.deepEqual(runs, [["x", "A"], ["y", "B"]]);
+  p1.lc.off(); // its predicate goes with its copy record
+  await w.enter("B", { collectionGuid: "hidden-col" });
+  assert.equal(runs.length, 3);
+});
+
+test("a registry of the old shape upgrades in place: its commands are never live and their names are free", async () => {
+  const w = world();
+  w.line("L", "!jira k");
+  /** @type {Array<[string, string]>} */ const old = [];
+  const legacy = { version: 1, commands: new Map([["jira", { name: "jira", description: "d", plugin: "p0", run: cmd("jira", old).run, version: 1 }]]), hidden: new Map() };
+  /** @type {any} */ (globalThis)[REGISTRY] = legacy;
+  const h = host(w, "p1");
+  assert.equal(reg(), legacy, "the same object");
+  assert.equal(h.lc.claimsLine(seg("!jira k")), false);
+  await w.enter("L");
+  assert.deepEqual(old, []);
+  /** @type {Array<[string, string]>} */ const runs = [];
+  assert.equal(h.lc.register(cmd("jira", runs)), true);
+  await w.enter("L");
+  assert.deepEqual([old.length, runs.length], [0, 1]);
+});
+
+test("a leave that throws, at off() or at a reload, still removes the copy record, elects the next handler and leaves no live command", async () => {
+  for (const how of ["off", "reload"]) {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!one x");
+    const p1 = host(w, "p1");
+    const p2 = host(w, "p2", { mod: v2 });
+    /** @type {Array<[string, string]>} */ const runs = [];
+    p2.lc.register(cmd("one", runs));
+    reg().handler.leave = () => { throw new Error("leave"); };
+    if (how === "off") p2.lc.off();
+    else host(w, "p2"); // reload at version 1 without off()
+    assert.equal(p2.lc.claimsLine(seg("!one x")), false, how);
+    assert.equal(p1.lc.claimsLine(seg("!one x")), false, how);
+    await w.enter("L");
+    assert.deepEqual(runs, [], how);
+    assert.equal(p1.lc.register(cmd("one", [])), true, `${how}: the name is free`);
+    assert.equal(reg().handler.version, 1, how);
+    assert.equal(reg().handler, reg().copies.get(how === "off" ? "p1" : "p2").handler, how);
+    if (how === "off") assert.equal(reg().copies.has("p2"), false);
+  }
+});
+
+test("an events.off that throws still removes the copy's commands, record and handler; a second off() retries the removal", async () => {
+  const w = world();
+  w.line("L", "!one x");
+  let fail = true;
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2", { mod: v2, events: { off: (/** @type {string} */ id) => { if (fail) throw new Error("off"); p2.handlers[Number(id)].off = true; } } });
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p2.lc.register(cmd("one", runs));
+  assert.doesNotThrow(() => p2.lc.off());
+  assert.equal(p2.handlers[0].off, false);
+  assert.equal(reg().copies.has("p2"), false);
+  assert.equal(reg().handler, reg().copies.get("p1").handler);
+  assert.equal(reg().commands.has("one"), false);
+  await w.enter("L");
+  assert.deepEqual(runs, []);
+  fail = false;
+  p2.lc.off();
+  assert.equal(p2.handlers[0].off, true);
+  assert.equal(p1.lc.register(cmd("one", [])), true);
+});
+
+test("an events.on that throws leaves no registry key on a first join and no new field on an existing registry", () => {
+  const w = world();
+  const on = () => { throw new Error("on"); };
+  assert.throws(() => host(w, "p1", { events: { on } }));
+  assert.equal(REGISTRY in globalThis, false);
+  /** @type {any} */ (globalThis)[REGISTRY] = { commands: new Map() };
+  assert.throws(() => host(w, "p1", { events: { on } }));
+  assert.deepEqual(Object.keys(reg()), ["commands"]);
+});
+
+test("a plugin at a higher version reloads at a lower version without off(): the old listener, commands and handler go", async () => {
+  const w = world();
+  w.line("L", "!one x");
+  const old = host(w, "p1", { mod: v2 });
+  /** @type {Array<[string, string]>} */ const r1 = [];
+  old.lc.register(cmd("one", r1));
+  const now = host(w, "p1");
+  assert.equal(old.handlers[0].off, true);
+  assert.equal(reg().handler.version, 1);
+  assert.equal(reg().handler, reg().copies.get("p1").handler);
+  assert.equal(old.lc.claimsLine(seg("!one x")), false);
+  assert.equal(old.lc.register(cmd("two", [])), false);
+  assert.equal(now.lc.claimsLine(seg("!one x")), false);
+  await w.enter("L");
+  assert.deepEqual(r1, []);
+});
+
+test("a copy replaced during its read: the Enter still runs once, through the handler installed when the read ends", async () => {
+  // Order 1: the passing copy reloads during its read, and the new copy hears the same Enter afterwards.
+  {
+    const w = world();
+    w.line("L", "!one x");
+    const old = host(w, "p1");
+    old.lc.register(cmd("one", []));
+    const release = w.hold();
+    const ev = w.event("L");
+    const passing = old.deliver(ev);
+    const now = host(w, "p1", { mod: v2 });
+    /** @type {Array<[string, string]>} */ const runs = [];
+    now.lc.register(cmd("one", runs));
+    const later = now.deliver(ev);
+    reg().handler.act = mock.fn(reg().handler.act);
+    release();
+    await Promise.all([passing, later]);
+    assert.deepEqual(runs, [["x", "L"]]);
+    assert.equal(reg().handler.act.mock.callCount(), 1, "the handler installed when the read ended acted");
+    assert.equal(w.reads, 1);
+  }
+  // Order 2: the plugin that owns the command reloads during another copy's read.
+  {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!one x");
+    const passing = host(w, "p0");
+    const old = host(w, "p1");
+    old.lc.register(cmd("one", []));
+    const release = w.hold();
+    const done = w.enter("L");
+    const now = host(w, "p1");
+    /** @type {Array<[string, string]>} */ const runs = [];
+    now.lc.register(cmd("one", runs));
+    release();
+    await done;
+    assert.deepEqual(runs, [["x", "L"]]);
+    assert.equal(w.reads, 1);
+    void passing;
+  }
+});
+
+test("every copy leaves during a read: the Enter runs nothing and throws nothing", async () => {
+  const w = world();
+  w.line("L", "!one x");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  p1.lc.register(cmd("one", runs));
+  const release = w.hold();
+  const done = w.enter("L");
+  p1.lc.off();
+  p2.lc.off();
+  release();
+  await assert.doesNotReject(done);
+  assert.deepEqual(runs, []);
+  assert.equal(reg().handler, null);
+});
+
+test("a created line of a type no key press makes runs nothing; text, task, ulist and an untyped event run the command", async () => {
+  const w = world();
+  w.line("L", "!one x");
+  const h = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  h.lc.register(cmd("one", runs));
+  for (const type of ["transclusion", "ref", "query", "image", "file", "media", "artifact", "table", "table-row", "table-cell", "app", "gplugin", "document", "error"]) await w.enter("L", { type });
+  assert.deepEqual(runs, []);
+  assert.equal(w.reads, 0);
+  for (const type of ["text", "task", "ulist", "olist", undefined]) await w.enter("L", { type });
+  assert.equal(runs.length, 5);
+});
+
+test("a line moved into another record during the read runs nothing", async () => {
+  const w = world();
+  w.line("L", "!one x", "n1");
+  const h = host(w, "p1");
+  /** @type {Array<[string, string]>} */ const runs = [];
+  h.lc.register(cmd("one", runs));
+  const release = w.hold();
+  const done = w.enter("L");
+  w.lines.get("L").record = { guid: "n2" };
+  release();
+  await done;
+  assert.deepEqual(runs, []);
+  await w.enter("L", { recordGuid: "n2" }); // positive control: the line sits in the event's record
+  assert.equal(runs.length, 1);
+});
+
+test("a record of another workspace is never live: its command does not run, its name is free, its handler is not elected", async () => {
+  const w = world();
+  w.line("L", "!one x");
+  const other = host(w, "p2", { mod: v2, workspace: "w2" });
+  /** @type {Array<[string, string]>} */ const r2 = [];
+  other.lc.register(cmd("one", r2));
+  const h = host(w, "p1");
+  assert.equal(reg().handler, reg().copies.get("p1").handler, "the higher version of another workspace is not elected");
+  assert.equal(h.lc.claimsLine(seg("!one x")), false);
+  await w.enter("L", {}, [h]);
+  assert.deepEqual(r2, []);
+  /** @type {Array<[string, string]>} */ const r1 = [];
+  assert.equal(h.lc.register(cmd("one", r1)), true);
+  await w.enter("L", {}, [h]);
+  assert.deepEqual(r1, [["x", "L"]]);
+});
+
+test("the module exports createLineCommands and VERSION 1 only", () => {
+  assert.deepEqual(Object.keys(v1).sort(), ["VERSION", "createLineCommands"]);
+  assert.equal(v1.VERSION, 1);
 });
 
 const DEPENDENCY = /^\s*import\b|\bimport\s*\(|\brequire\s*\(|^\s*export\s+(?:\*|\{[^}]*\})[^;]*\bfrom\b/m;
