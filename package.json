@@ -7,5 +7,6 @@
   "exports": { ".": "./linecommands.js" },
   "files": ["linecommands.js"],
   "scripts": { "test": "node --test test/*.test.js" },
-  "engines": { "node": ">=24.3" }
+  "engines": { "node": ">=24.3" },
+  "devDependencies": { "esbuild": "0.28.2" }
 }
