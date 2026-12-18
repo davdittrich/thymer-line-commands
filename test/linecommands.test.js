@@ -69,9 +69,10 @@ function world() {
 /**
  * One plugin's copy on the page. A listener added without the `collection` option hears only the plugin's own collection, as the SDK does.
  * @param {ReturnType<typeof world>} w @param {string} plugin
- * @param {{ mod?: any, workspace?: string, isHidden?: (collectionGuid: string | null) => boolean, events?: Record<string, any> }} [o]
+ * Its `ui` records every dropdown it creates; `ui` and `write` in the options replace the default panel and writer.
+ * @param {{ mod?: any, workspace?: string, isHidden?: (collectionGuid: string | null) => boolean, events?: Record<string, any>, ui?: Record<string, any>, write?: (g: string, t: string, expected?: any) => Promise<unknown> }} [o]
  */
-function host(w, plugin, { mod = v1, workspace = "w1", isHidden, events: over = {} } = {}) {
+function host(w, plugin, { mod = v1, workspace = "w1", isHidden, events: over = {}, ui: uiOver = {}, write: writeOver } = {}) {
   /** @type {Array<{ name: string, fn: (ev: any) => any, opts: any, off: boolean }>} */ const handlers = [];
   /** @type {any[]} */ const writes = [];
   const own = `own-${plugin}`;
@@ -80,11 +81,21 @@ function host(w, plugin, { mod = v1, workspace = "w1", isHidden, events: over = 
     off: (/** @type {string} */ id) => { handlers[Number(id)].off = true; },
     ...over,
   };
-  const ui = { getActivePanel: () => ({ getElement: () => ({}) }), createDropdown: () => ({ destroy() {} }) };
-  const write = async (/** @type {string} */ g, /** @type {string} */ t, /** @type {any} */ expected) => (writes.push([g, t, expected]), true);
+  /** @type {Array<{ opts: any, destroyed: boolean }>} */ const dropdowns = [];
+  const flags = { destroyThrows: false };
+  const ui = {
+    getActivePanel: () => ({ getElement: () => ({}) }),
+    createDropdown: (/** @type {any} */ opts) => {
+      const d = { opts, destroyed: false, destroy() { d.destroyed = true; if (flags.destroyThrows) throw new Error("destroy"); } };
+      dropdowns.push(d);
+      return d;
+    },
+    ...uiOver,
+  };
+  const write = writeOver ?? (async (/** @type {string} */ g, /** @type {string} */ t, /** @type {any} */ expected) => (writes.push([g, t, expected]), true));
   const lc = mod.createLineCommands({ events, ui, data: w.data(), plugin, workspace, write, isHidden });
   const h = {
-    lc, handlers, writes, hearing: true,
+    lc, handlers, writes, dropdowns, flags, hearing: true,
     /** @param {Record<string, any>} ev */
     deliver: (ev) => Promise.all(handlers.filter((x) => x.name === "lineitem.created" && !x.off && (x.opts?.collection === "*" || ev.collectionGuid === own)).map((x) => x.fn(ev))),
   };
@@ -634,4 +645,218 @@ test("the module imports nothing", () => {
   }
   const src = readFileSync(new URL("../linecommands.js", import.meta.url), "utf8");
   assert.equal(DEPENDENCY.test(src), false);
+});
+
+/** The pick of the option labelled for `name`; the returned promise ends when the whole pick ends. @param {{ opts: any }} d @param {string} name */
+const pick = (d, name) => d.opts.options.find((/** @type {any} */ o) => o.label.startsWith(`!${name}:`)).onSelected();
+const dropdownsOf = (/** @type {any[]} */ hosts) => hosts.flatMap((h) => h.dropdowns);
+
+test("a lone ! opens one list of every live command, labelled !name: description, however many copies hear it", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  p1.lc.register(cmd("one", []));
+  p2.lc.register(cmd("two", []));
+  await w.enter("L");
+  const all = dropdownsOf([p1, p2]);
+  assert.equal(all.length, 1);
+  assert.deepEqual(all[0].opts.options.map((/** @type {any} */ o) => o.label).sort(), ["!one: does one", "!two: does two"]);
+  assert.ok(all[0].opts.attachedTo, "anchored to the panel element");
+});
+
+test("a copy that departs while its read is pending opens the list through its plugin's current record, or no list without one", async () => {
+  {
+    const w = world();
+    w.line("L", "!");
+    const old = host(w, "p1");
+    host(w, "p2").lc.register(cmd("two", []));
+    const release = w.hold();
+    const done = w.enter("L", {}, [old]);
+    const now = host(w, "p1");
+    release();
+    await done;
+    assert.equal(old.dropdowns.length, 0, "the departed record opens nothing");
+    assert.equal(now.dropdowns.length, 1, "the plugin's current record opens the list");
+  }
+  {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!");
+    const p1 = host(w, "p1");
+    const p2 = host(w, "p2");
+    p2.lc.register(cmd("two", []));
+    const release = w.hold();
+    const done = w.enter("L", {}, [p1]);
+    p1.lc.off();
+    release();
+    await assert.doesNotReject(done);
+    assert.equal(dropdownsOf([p1, p2]).length, 0, "no record of the plugin is left");
+  }
+});
+
+test("a lone ! with no live command opens no list and keeps the open one", async () => {
+  const w = world();
+  w.line("L", "!");
+  w.line("M", "!");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  await w.enter("L", {}, [p2]);
+  assert.equal(p2.dropdowns.length, 0, "no command at all");
+  p1.lc.register(cmd("one", []));
+  await w.enter("M", {}, [p2]);
+  assert.equal(p2.dropdowns.length, 1);
+  p1.lc.off();
+  w.line("N", "!");
+  await w.enter("N", {}, [p2]);
+  assert.equal(p2.dropdowns.length, 1, "the last command left, so no new list");
+  assert.equal(p2.dropdowns[0].destroyed, false, "the open list stays");
+});
+
+test("a lone ! with no panel element opens no list and keeps the open one", async () => {
+  const w = world();
+  w.line("L", "!");
+  w.line("M", "!");
+  const p1 = host(w, "p1");
+  const noPanel = host(w, "p2", { ui: { getActivePanel: () => null } });
+  const noElement = host(w, "p3", { ui: { getActivePanel: () => ({ getElement: () => null }) } });
+  p1.lc.register(cmd("one", []));
+  await w.enter("L", {}, [p1]);
+  await w.enter("M", {}, [noPanel]);
+  w.line("N", "!");
+  await w.enter("N", {}, [noElement]);
+  assert.equal(dropdownsOf([noPanel, noElement]).length, 0);
+  assert.equal(p1.dropdowns.length, 1);
+  assert.equal(p1.dropdowns[0].destroyed, false, "the open list stays");
+});
+
+test("a pick of another plugin's command re-reads the line and writes !name through that plugin's writer with the list's segments as expected", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  p2.lc.register(cmd("two", []));
+  await w.enter("L", {}, [p1]);
+  const reads = w.reads;
+  await pick(p1.dropdowns[0], "two");
+  assert.deepEqual(p2.writes, [["L", "!two", seg("!")]]);
+  assert.deepEqual(p1.writes, [], "never through the listing copy's writer");
+  assert.equal(w.reads, reads + 1, "one re-read at pick time");
+});
+
+test("a pick after the line moved to another record or went writes nothing", async () => {
+  for (const change of [(/** @type {any} */ w) => w.line("L", "!", "n2"), (/** @type {any} */ w) => w.lines.delete("L")]) {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!");
+    const p1 = host(w, "p1");
+    p1.lc.register(cmd("one", []));
+    await w.enter("L");
+    change(w);
+    await pick(p1.dropdowns[0], "one");
+    assert.deepEqual(p1.writes, []);
+  }
+});
+
+test("a refused, a rejecting and a throwing writer cause no unhandled error", async () => {
+  const writers = [async () => false, async () => { throw new Error("async"); }, () => { throw new Error("sync"); }];
+  for (const write of writers) {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!");
+    const p1 = host(w, "p1", { write: /** @type {any} */ (write) });
+    p1.lc.register(cmd("one", []));
+    await w.enter("L");
+    await assert.doesNotReject(pick(p1.dropdowns[0], "one"));
+  }
+});
+
+test("off() closes only the list its own copy opened", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  p1.lc.register(cmd("one", []));
+  await w.enter("L", {}, [p1]);
+  p2.lc.off();
+  assert.equal(p1.dropdowns[0].destroyed, false);
+  p1.lc.off();
+  assert.equal(p1.dropdowns[0].destroyed, true);
+});
+
+test("a pick of a command whose plugin left after the list opened writes nothing", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1");
+  const p2 = host(w, "p2");
+  p2.lc.register(cmd("two", []));
+  await w.enter("L", {}, [p1]);
+  p2.lc.off();
+  await pick(p1.dropdowns[0], "two");
+  assert.deepEqual([...p1.writes, ...p2.writes], []);
+});
+
+test("a pick acts only while its list is the open one, and only once", async () => {
+  const w = world();
+  w.line("L", "!");
+  w.line("M", "!");
+  const p1 = host(w, "p1");
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  await w.enter("M");
+  const [first, second] = p1.dropdowns;
+  await pick(first, "one");
+  assert.deepEqual(p1.writes, [], "a replaced list picks nothing");
+  await pick(second, "one");
+  assert.deepEqual(p1.writes, [["M", "!one", seg("!")]]);
+  await pick(second, "one");
+  assert.equal(p1.writes.length, 1, "a closed list picks nothing");
+});
+
+test("a pick after a line change is refused by a writer that honours expected; an unchanged line is written", async () => {
+  /** @param {ReturnType<typeof world>} w */
+  const honouring = (w) => async (/** @type {string} */ g, /** @type {string} */ t, /** @type {any} */ expected) => {
+    const line = w.lines.get(g);
+    if (JSON.stringify(line.segments) !== JSON.stringify(expected)) return false;
+    line.segments = seg(t);
+    return true;
+  };
+  for (const edit of [false, true]) {
+    delete /** @type {any} */ (globalThis)[REGISTRY];
+    const w = world();
+    w.line("L", "!");
+    const p1 = host(w, "p1", { write: honouring(w) });
+    p1.lc.register(cmd("one", []));
+    await w.enter("L");
+    if (edit) w.lines.get("L").segments = seg("!edited while the list was open");
+    await pick(p1.dropdowns[0], "one");
+    assert.deepEqual(w.lines.get("L").segments, edit ? seg("!edited while the list was open") : seg("!one"));
+  }
+});
+
+test("a pick closes the list before it writes", async () => {
+  const w = world();
+  w.line("L", "!");
+  /** @type {any} */ let d;
+  /** @type {boolean | null} */ let closedAtWrite = null;
+  const p1 = host(w, "p1", { write: async () => { closedAtWrite = d.destroyed; return true; } });
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  d = p1.dropdowns[0];
+  await pick(d, "one");
+  assert.equal(closedAtWrite, true);
+});
+
+test("a lone ! closes the open list, also when its destroy throws", async () => {
+  const w = world();
+  w.line("L", "!");
+  w.line("M", "!");
+  const p1 = host(w, "p1");
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  p1.flags.destroyThrows = true;
+  await w.enter("M");
+  assert.equal(p1.dropdowns.length, 2, "the new list opens");
+  assert.equal(p1.dropdowns[0].destroyed, true, "the open one closed");
+  assert.equal(p1.dropdowns[1].destroyed, false);
 });
