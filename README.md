@@ -11,7 +11,7 @@ The package is source, not a runtime plugin. Each plugin's esbuild bundle includ
 Add the package to `devDependencies`, pinned by tag:
 
 ```json
-"thymer-line-commands": "git+https://github.com/davdittrich/thymer-line-commands.git#v1.0.0"
+"thymer-line-commands": "git+https://github.com/davdittrich/thymer-line-commands.git#v1.0.1"
 ```
 
 Commit the lockfile. Install with `npm ci`, so the commit sha in the lockfile wins over the tag. Tags never move. The explicit HTTPS form keeps the lockfile on HTTPS; the `github:` shorthand may resolve to SSH.
@@ -44,7 +44,7 @@ lc.off();
 - `register({ name, description, run })` adds a command. It returns `true` or `false`. It returns `false` when the name is outside the grammar, when `run` is not a function, or when a live copy of another plugin holds the name. A plugin that registers a name it already holds replaces its own command.
 - `claimsLine(segments)` returns `true` when a line reads as `!name` or `!name args` for a registered, live command. It returns `false` for a lone `!` and for every other line. A paste handler uses it to leave such a line alone.
 - `off()` stops the listener and removes this copy's commands and open list. Another plugin's commands stay. It may run again.
-- `VERSION` is the module version. The newest copy supplies the shared handler.
+- `VERSION` is the module version. It is 2 in `v1.0.1`. The newest copy supplies the shared handler.
 
 ## Protocol rules
 
@@ -100,6 +100,8 @@ The package must type-check against the consumer's SDK types, and the consumer's
 ## Versions
 
 `VERSION` goes up by one in every release that changes the module's code. A change to the meaning of a registry field is a breaking change and needs a new registry key. The first release is `v1.0.0` with `VERSION` 1. Parts frozen at version 1 may only gain fields.
+
+`v1.0.1` has `VERSION` 2. When a list opens, it copies the line's segments. A pick passes that copy as `expected`, so a later edit of the line cannot change it. `v1.0.0` keeps the segments by reference. The handler of the newest copy builds the list. The fix is live only while a copy with `VERSION` 2 or higher is in the window.
 
 ## Test
 

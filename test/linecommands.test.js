@@ -19,14 +19,14 @@ afterEach(() => { mock.restoreAll(); });
 /** A copy of the module with its VERSION line rewritten, loaded from a temporary directory. @param {number} version */
 async function moduleAt(version) {
   const src = readFileSync(new URL("../linecommands.js", import.meta.url), "utf8");
-  const out = src.replace(/^export const VERSION = 1;$/m, `export const VERSION = ${version};`);
+  const out = src.replace(/^export const VERSION = \d+;$/m, `export const VERSION = ${version};`);
   assert.notEqual(out, src, "the VERSION line was rewritten");
   const file = join(mkdtempSync(join(tmpdir(), "linecommands-")), "linecommands.js");
   writeFileSync(file, out);
   return import(pathToFileURL(file).href);
 }
-/** @type {any} */ let v2;
-before(async () => { v2 = await moduleAt(2); });
+/** The module one version above the current one. @type {any} */ let v2;
+before(async () => { v2 = await moduleAt(v1.VERSION + 1); });
 
 /** One window: the page and the hosts that hear its events. */
 function world() {
@@ -274,11 +274,11 @@ test("the copy with the higher version supplies the handler, whatever the join o
   const w = world();
   host(w, "a", { mod: v2 });
   host(w, "b");
-  assert.equal(reg().handler.version, 2, "a lower version joining later does not replace it");
+  assert.equal(reg().handler.version, v2.VERSION, "a lower version joining later does not replace it");
   delete /** @type {any} */ (globalThis)[REGISTRY];
   host(w, "c");
   host(w, "d", { mod: v2 });
-  assert.equal(reg().handler.version, 2);
+  assert.equal(reg().handler.version, v2.VERSION);
   delete /** @type {any} */ (globalThis)[REGISTRY];
   host(w, "e");
   host(w, "f");
@@ -486,7 +486,7 @@ test("a leave that throws, at off() or at a reload, still removes the copy recor
     await w.enter("M", {}, [p1]);
     assert.deepEqual(p1.dropdowns[0].opts.options.map((/** @type {any} */ o) => o.label), ["!two: does two"], `${how}: the departed copy's command is not listed`);
     assert.equal(p1.lc.register(cmd("one", [])), true, `${how}: the name is free`);
-    assert.equal(reg().handler.version, 1, how);
+    assert.equal(reg().handler.version, v1.VERSION, how);
     assert.equal(reg().handler, reg().copies.get(how === "off" ? "p1" : "p2").handler, how);
     if (how === "off") assert.equal(reg().copies.has("p2"), false);
   }
@@ -536,7 +536,7 @@ test("a plugin at a higher version reloads at a lower version without off(): the
   assert.equal(old.handlers[0].off, true);
   assert.equal(old.dropdowns[0].destroyed, true, "the old list went");
   assert.equal(reg().list, null);
-  assert.equal(reg().handler.version, 1);
+  assert.equal(reg().handler.version, v1.VERSION);
   assert.equal(reg().handler, reg().copies.get("p1").handler);
   assert.equal(old.lc.claimsLine(seg("!one x")), false);
   assert.equal(old.lc.register(cmd("two", [])), false);
@@ -650,9 +650,9 @@ test("a record of another workspace is never live: its command does not run, its
   assert.deepEqual(r1, [["x", "L"]]);
 });
 
-test("the module exports createLineCommands and VERSION 1 only", () => {
+test("the module exports createLineCommands and VERSION 2 only", () => {
   assert.deepEqual(Object.keys(v1).sort(), ["VERSION", "createLineCommands"]);
-  assert.equal(v1.VERSION, 1);
+  assert.equal(v1.VERSION, 2);
 });
 
 const DEPENDENCY = /^\s*import\b|\bimport\s*\(|\brequire\s*\(|^\s*export\s+(?:\*|\{[^}]*\})[^;]*\bfrom\b/m;
@@ -774,6 +774,51 @@ test("a pick of another plugin's command re-reads the line and writes !name thro
     assert.deepEqual(lister.writes, [], "never through the listing copy's writer");
     assert.equal(w.reads, reads + 1, "one re-read at pick time");
   }
+});
+
+test("a pick passes the segments of the open list, though Thymer edits the line's own segments in place afterwards", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1");
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  const live = w.lines.get("L").segments;
+  live[0].text = "!edited in place"; // an element of the array
+  live.push({ type: "text", text: " and more" }); // the array itself
+  await pick(p1.dropdowns[0], "one");
+  assert.deepEqual(p1.writes, [["L", "!one", seg("!")]]);
+});
+
+test("a writer that honours expected refuses a line edited in place while the list was open", async () => {
+  const w = world();
+  w.line("L", "!");
+  const p1 = host(w, "p1", {
+    write: async (g, t, expected) => {
+      const line = w.lines.get(g);
+      if (JSON.stringify(line.segments) !== JSON.stringify(expected)) return false;
+      line.segments = seg(t);
+      return true;
+    },
+  });
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  w.lines.get("L").segments[0].text = "!edited in place";
+  await pick(p1.dropdowns[0], "one");
+  assert.deepEqual(w.lines.get("L").segments, seg("!edited in place"), "the user's edit survives the pick");
+});
+
+test("a list opens and a pick writes on a line whose text segment holds an object, copied without a throw", async () => {
+  const w = world();
+  // Thymer types an object `text` for link, ref and mention segments; one that String() reads as "" keeps the line a lone "!".
+  const object = { href: "https://example.com", toString: () => "", onClick() {} };
+  w.line("L", [{ type: "text", text: "!" }, { type: "text", text: object }]);
+  const p1 = host(w, "p1");
+  p1.lc.register(cmd("one", []));
+  await w.enter("L");
+  assert.equal(p1.dropdowns.length, 1, "the list opens");
+  await pick(p1.dropdowns[0], "one");
+  assert.equal(p1.writes.length, 1, "the pick writes");
+  assert.deepEqual(p1.writes[0][2], [{ type: "text", text: "!" }, { type: "text", text: { href: "https://example.com" } }], "expected is the JSON copy of the segments");
 });
 
 test("a pick after the line moved to another record or went writes nothing", async () => {

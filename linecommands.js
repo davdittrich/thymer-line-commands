@@ -7,7 +7,7 @@
 // The module imports nothing, so every copy stays interchangeable, and it writes no line itself.
 
 /** The protocol version of this copy; the highest version in a workspace supplies the handler. */
-export const VERSION = 1;
+export const VERSION = 2;
 
 /** @typedef {{ plugin: string, workspace: string, data: DataAPI, ui: UIAPI,
  *   write: (lineGuid: string, text: string, expected?: PluginLineItemSegment[]) => Promise<unknown>,
@@ -137,7 +137,8 @@ function openList(reg, line, copy) {
   const attachedTo = owner.ui.getActivePanel()?.getElement();
   if (!attachedTo) return;
   closeList(reg);
-  /** @type {Snapshot} */ const snap = { guid: line.guid, recordGuid: line.record?.guid, segments: line.segments };
+  // A deep copy: Thymer may edit the line's segments in place, and a shared reference would make a pick's `expected` follow the edit.
+  /** @type {Snapshot} */ const snap = { guid: line.guid, recordGuid: line.record?.guid, segments: JSON.parse(JSON.stringify(line.segments)) };
   /** @type {Registry["list"]} */ const list = { dropdown: /** @type {any} */ (null), copy: owner };
   list.dropdown = owner.ui.createDropdown({
     attachedTo,
