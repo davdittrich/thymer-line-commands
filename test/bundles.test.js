@@ -13,6 +13,7 @@ import vm from "node:vm";
 import { build } from "esbuild";
 
 const SRC = fileURLToPath(new URL("../linecommands.js", import.meta.url));
+const FROZEN = readFileSync(fileURLToPath(new URL("./fixtures/v1.0.0.js", import.meta.url)), "utf8");
 const MARK = "[higher] ";
 /** The entry of a fake plugin's bundle. */
 const PLUGIN = `
@@ -51,12 +52,12 @@ async function bundle(dir, globalName, version, marked) {
   return readFileSync(join(dir, `${globalName}.js`), "utf8");
 }
 
-/** @type {{ older: string, higher: string }} */ let code;
+/** @type {{ older: string, higher: string, current: string }} */ let code;
 /** @type {string} */ let dir;
 before(async () => {
   // Built into a temporary directory, so nothing reaches the repository.
   dir = mkdtempSync(join(tmpdir(), "bundles-"));
-  code = { older: await bundle(dir, "OlderCopy", 1, false), higher: await bundle(dir, "HigherCopy", 2, true) };
+  code = { older: await bundle(dir, "OlderCopy", 1, false), higher: await bundle(dir, "HigherCopy", 2, true), current: await bundle(dir, "CurrentCopy", 1, true) };
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -97,19 +98,41 @@ function window(o = {}) {
   const b = host(world, "pb", o.higherHidden);
   const A = older.start(a.deps);
   const B = higher.start(b.deps);
-  let n = 0;
   return {
     world, a, b, A, B, versions: [older.VERSION, higher.VERSION],
     registry: () => vm.runInContext("globalThis[Symbol.for('thymer.lineCommands')]", ctx),
-    /** A local Enter after the line `guid` holding `text`, heard by the hosts in the given order. @param {string} text @param {any[]} order @param {string} [collection] */
-    async enter(text, order, collection = "c1") {
-      const guid = `L${++n}`;
-      world.lines.set(guid, { guid, type: "text", record: { guid: "r1" }, segments: [{ type: "text", text }] });
-      const ev = { source: { isLocal: true }, lineItemGuid: `new${n}`, afterGuid: guid, parentGuid: null, type: "text", recordGuid: "r1", collectionGuid: collection };
-      await Promise.all(order.map((h) => h.deliver(ev)));
-      return guid;
-    },
+    enter: enterOf(world),
   };
+}
+
+/** A local Enter after the line holding `text`, heard by the hosts in the given order. @param {{ lines: Map<string, any> }} world */
+function enterOf(world) {
+  let n = 0;
+  return async (/** @type {string} */ text, /** @type {any[]} */ order, collection = "c1") => {
+    const guid = `L${++n}`;
+    world.lines.set(guid, { guid, type: "text", record: { guid: "r1" }, segments: [{ type: "text", text }] });
+    const ev = { source: { isLocal: true }, lineItemGuid: `new${n}`, afterGuid: guid, parentGuid: null, type: "text", recordGuid: "r1", collectionGuid: collection };
+    await Promise.all(order.map((h) => h.deliver(ev)));
+    return guid;
+  };
+}
+
+/**
+ * A fresh window with the frozen bundle of tag v1.0.0 and the current code (VERSION 1, labels marked), joined in the
+ * given order. Both are VERSION 1, so the later join supplies the handler and a marked label shows the current copy built the list.
+ * @param {boolean} frozenFirst
+ */
+function frozenWindow(frozenFirst) {
+  const ctx = vm.createContext({ performance });
+  const world = { lines: /** @type {Map<string, any>} */ (new Map()), reads: 0 };
+  const f = host(world, "pf");
+  const c = host(world, "pc");
+  /** @param {string} src @param {string} name @param {ReturnType<typeof host>} h */
+  const join = (src, name, h) => (vm.runInContext(src, ctx), vm.runInContext(name, ctx).start(h.deps));
+  /** @type {any} */ let F, C;
+  if (frozenFirst) { F = join(FROZEN, "FrozenV1", f); C = join(code.current, "CurrentCopy", c); }
+  else { C = join(code.current, "CurrentCopy", c); F = join(FROZEN, "FrozenV1", f); }
+  return { world, f, c, F, C, registry: () => vm.runInContext("globalThis[Symbol.for('thymer.lineCommands')]", ctx), enter: enterOf(world) };
 }
 
 // Array.from: the option list is built in the vm context, and deepEqual compares prototypes across realms.
@@ -182,3 +205,49 @@ test("after off() of the higher bundle the other's commands still run and the li
   assert.equal(all.length, 1);
   assert.deepEqual(labels(all[0]), ["!demo: does demo"], "no marker, and the gone bundle's command is not listed");
 });
+
+// Seam 2 with real older code: the frozen bundle of tag v1.0.0 beside the current code. Both are VERSION 1; on a tie the
+// later join supplies the handler, so the current copy handles when it loads second and the frozen copy when it loads first.
+for (const frozenFirst of [true, false]) {
+  const load = frozenFirst ? "frozen v1.0.0 loads first" : "current loads first";
+  const handlerMarked = frozenFirst; // the current copy's handler marks labels; the frozen one never does
+
+  test(`frozen v1.0.0 and current: both plugins' commands run from one registry when ${load}`, async () => {
+    const w = frozenWindow(frozenFirst);
+    assert.equal(w.F.add("demo"), true);
+    assert.equal(w.C.add("demo"), false, "the name belongs to the other bundle");
+    assert.equal(w.C.add("other"), true);
+    assert.equal(w.registry().copies.size, 2, "one registry holds both copies");
+    const g1 = await w.enter("!demo x", [w.f, w.c]);
+    const g2 = await w.enter("!other y", [w.f, w.c]);
+    assert.deepEqual(ran(w.F), [["x", g1]]);
+    assert.deepEqual(ran(w.C), [["y", g2]], "the refused name ran nothing in the second bundle");
+  });
+
+  for (const first of /** @type {const} */ (["f", "c"])) {
+    test(`frozen v1.0.0 and current: one run and one read per Enter when ${load} and ${first === "f" ? "the frozen" : "the current"} host hears it first`, async () => {
+      const w = frozenWindow(frozenFirst);
+      w.F.add("demo");
+      w.C.add("other");
+      assert.equal(w.registry().handler.version, 1, "a tie");
+      const order = first === "f" ? [w.f, w.c] : [w.c, w.f];
+      const g = await w.enter("!demo x", order);
+      assert.deepEqual(ran(w.F), [["x", g]], "the command ran once");
+      assert.equal(w.world.reads, 1, "one line read for both copies");
+      await w.enter("!", order);
+      assert.equal(w.world.reads, 2, "one more read for the next Enter");
+      assert.equal(await w.enter("!other z", order).then(() => ran(w.C).length), 1, "the current copy's command ran once");
+    });
+  }
+
+  test(`frozen v1.0.0 and current: one list holds both plugins' commands when ${load}, built by the later join`, async () => {
+    const w = frozenWindow(frozenFirst);
+    w.F.add("demo");
+    w.C.add("other");
+    await w.enter("!", [w.f, w.c]);
+    const all = [...w.f.dropdowns, ...w.c.dropdowns];
+    assert.equal(all.length, 1);
+    const want = ["!demo: does demo", "!other: does other"].map((l) => (handlerMarked ? MARK : "") + l);
+    assert.deepEqual(labels(all[0]).sort(), want, handlerMarked ? "the current handler joined later and marked the list" : "the frozen handler joined later and left the list unmarked");
+  });
+}

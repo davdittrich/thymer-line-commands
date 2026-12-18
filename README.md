@@ -16,6 +16,14 @@ Add the package to `devDependencies`, pinned by tag:
 
 Commit the lockfile. Install with `npm ci`, so the commit sha in the lockfile wins over the tag. Tags never move. The explicit HTTPS form keeps the lockfile on HTTPS; the `github:` shorthand may resolve to SSH.
 
+npm 12 refuses Git dependencies by default and fails with `EALLOWGIT`. Commit a project `.npmrc` with this line:
+
+```ini
+allow-git=root
+```
+
+It allows only the Git dependencies that the consumer's own `package.json` names. Never use `allow-git=all`, and do not pass a flag per install: `npm ci` in CI would fail.
+
 Try an unreleased change with `npm install ../thymer-line-commands` in a consumer. Never commit that install. Try it with no other copy loaded in the window: it shares `VERSION` with the released copies, so the load order would pick the handler.
 
 ## Interface
