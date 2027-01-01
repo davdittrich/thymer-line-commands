@@ -24,6 +24,14 @@ allow-git=root
 
 It allows only the Git dependencies that the consumer's own `package.json` names. Never use `allow-git=all`, and do not pass a flag per install: `npm ci` in CI would fail.
 
+Move the pin to a new tag with this command, then commit `package.json` and the lockfile:
+
+```bash
+npm uninstall thymer-line-commands && npm install --save-dev "git+https://github.com/davdittrich/thymer-line-commands.git#<tag>"
+```
+
+Without the uninstall, npm 12 stops with `EALLOWGIT`: the old lockfile entry makes it treat the new commit as a dependency that is not a root one.
+
 Try an unreleased change with `npm install ../thymer-line-commands` in a consumer. Never commit that install. Try it with no other copy loaded in the window: it shares `VERSION` with the released copies, so the load order would pick the handler.
 
 ## Interface
