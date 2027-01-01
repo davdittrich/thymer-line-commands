@@ -1,6 +1,6 @@
 {
   "name": "thymer-line-commands",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "The shared !name args line-command protocol for Thymer plugins",
   "license": "MIT",
   "type": "module",
